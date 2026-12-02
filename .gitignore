@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local secrets
+.env
+
+# Tooling and caches
+.omo/
+.opencode/
+.codegraph
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
+
+*.log
+
+# runtime artifacts
+/saves/

@@ -1,0 +1,72 @@
+[project]
+name = "world-engine"
+version = "0.1.0"
+description = "多智能体世界模拟与角色扮演引擎：带结构化世界状态、事件溯源、离散事件调度与导演评估"
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "goddonebianu", email = "goddonebianu@outlook.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "anyio>=4.15.1",
+    "langchain>=1.4.2",
+    "langchain-openai>=1.6.2",
+    "langgraph>=1.2.11",
+    "pydantic>=2.13.5",
+    "python-dotenv>=1.2.3",
+    "rich>=15.0.0",
+    "typer>=0.27.2",
+]
+
+[project.scripts]
+world-engine = "world_engine:main"
+
+[build-system]
+requires = ["uv_build>=0.12.16,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.40.1",
+    "pytest>=9.1.1",
+    "ruff>=0.16.8",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",  # 与 ruff formatter 冲突
+    "D203",    # 与 D211 不兼容
+    "D213",    # 与 D212 不兼容
+    "ISC001",  # 与 ruff formatter 冲突
+    "RUF001",  # 本项目刻意使用中文全角标点
+    "RUF002",  # 同上，文档字符串
+    "RUF003",  # 同上，注释
+    "D400",    # 中文文档字符串以「。」结尾，该规则不识别
+    "D415",    # 同上
+    "CPY001",  # 本项目不加版权头
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = [
+    "S101",    # 测试本身就靠 assert
+    "PLR2004", # 测试数据允许直接写字面量数字
+    "SLF001",  # 测试需要直接校验内部成员
+    "D103",    # 测试函数名本身就是说明
+]
+
+[tool.basedpyright]
+typeCheckingMode = "all"
+pythonVersion = "3.14"
+venvPath = "."
+venv = ".venv"
+# Typer 的习惯用法是在参数默认值里直接调用 typer.Option / typer.Argument。
+reportCallInDefaultInitializer = "none"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
