@@ -1,8 +1,10 @@
 # world-engine
 
-多智能体世界模拟与角色扮演引擎。世界状态完全结构化，事件流只追加，大模型输出全部经过 Pydantic Schema 校验。
-
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Pydantic](https://img.shields.io/badge/Pydantic-2-E92063?logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
+
+多智能体世界模拟与角色扮演引擎。世界状态完全结构化，事件流只追加，大模型输出全部经过 Pydantic Schema 校验。
 
 ## 简介
 
