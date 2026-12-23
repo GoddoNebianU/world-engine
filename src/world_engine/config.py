@@ -228,16 +228,11 @@ class _RawMain(BaseModel):
 
 
 class _RawGoal(BaseModel):
-    """剧本中的角色初始目标：仅配置主线，具体子目标在运行过程中由角色自行拆解。"""
+    """剧本中的角色初始目标：主线与显式验收步骤都必须填写。"""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
     main: _RawMain
-
-
-class _PlannedGoal(_RawGoal):
-    """显式验收条件的新版剧本。旧格式仍由角色在首拍自行拆解。"""
-
     steps: list[GoalStep] = Field(min_length=1)
 
 
@@ -277,7 +272,7 @@ class _RawCharacter(BaseModel):
     traits: dict[str, str]
     memories: list[str]
     location: str = Field(min_length=1)
-    goal: _PlannedGoal | _RawGoal
+    goal: _RawGoal
     retirable: bool
     goal_invincible: bool
 
@@ -572,11 +567,10 @@ def _resolve_characters(raws: list[_RawCharacter]) -> list[CharacterSpec]:
 
 def _goal_tree(goal: _RawGoal) -> GoalTree:
     main = goal.main
-    steps = goal.steps if isinstance(goal, _PlannedGoal) else []
     return GoalTree(
         main=MainGoal(text=main.text, close_on_subgoals=main.close_on_subgoals),
         subs=[
             SubGoal(id=f"台阶{idx}", text=step.text, check=step.check)
-            for idx, step in enumerate(steps, 1)
+            for idx, step in enumerate(goal.steps, 1)
         ],
     )

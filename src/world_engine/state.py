@@ -97,7 +97,7 @@ class MemoryEntry(BaseModel):
 
     t: Minutes
     text: str = Field(min_length=1)
-    source_ids: tuple[int, ...] = ()
+    source_ids: tuple[int, ...]
 
 
 class StandingIntention(BaseModel):
@@ -109,11 +109,11 @@ class StandingIntention(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
     text: str = Field(min_length=1)
-    targets: list[str] = Field(default_factory=list)
+    targets: list[str]
     born: Minutes
     horizon: Minutes
     # 玩家手动注入的意图优先级高于模型判断，导演不会对其下发纠偏。
-    from_player: bool = False
+    from_player: bool
 
     def expired_at(self, now: Minutes) -> bool:
         """判断该行动打算在指定世界时间是否已过期。"""
@@ -133,9 +133,9 @@ class WaitingState(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
-    kind: WaitKind = "any"
-    location: str | None = None
-    subject: str | None = None
+    kind: WaitKind
+    location: str | None
+    subject: str | None
     until: Minutes
 
 
@@ -167,23 +167,23 @@ class CharacterState(BaseModel):
 
     card: CharacterCard
     goal_tree: GoalTree
-    goal_history: list[GoalTree] = Field(default_factory=list)
+    goal_history: list[GoalTree]
     location_id: str
-    next_free: Minutes = Minutes(0)
-    attributes: dict[str, str] = Field(default_factory=dict)
-    memories: list[MemoryEntry] = Field(default_factory=list)
-    standing: StandingIntention | None = None
-    waiting: WaitingState | None = None
+    next_free: Minutes
+    attributes: dict[str, str]
+    memories: list[MemoryEntry]
+    standing: StandingIntention | None
+    waiting: WaitingState | None
     # 导演下发的一次性纠偏提示，角色在下一次生成想法后即清空。
-    directive: str | None = None
+    directive: str | None
     retirable: bool
-    # 剧本设定该角色的目标不可失败或搁置；旧存档缺失该字段时按普通角色处理。
-    goal_invincible: bool = False
-    # 在场状态：away 表示暂时离场，location_id 仍保留最后合法地点；旧存档缺省为在场。
-    presence: Presence = "present"
-    departed_at: Minutes | None = None
-    last_location_id: str | None = None
-    depart_note: str | None = None
+    # 剧本设定该角色的目标不可失败或搁置。
+    goal_invincible: bool
+    # 在场状态：away 表示暂时离场，location_id 仍保留最后合法地点。
+    presence: Presence
+    departed_at: Minutes | None
+    last_location_id: str | None
+    depart_note: str | None
 
     @property
     def name(self) -> str:
@@ -203,9 +203,9 @@ class ItemState(BaseModel):
 
     name: str
     location_id: str
-    holder: str | None = None
-    container: str | None = None
-    attributes: dict[str, str] = Field(default_factory=dict)
+    holder: str | None
+    container: str | None
+    attributes: dict[str, str]
 
 
 class LocationState(BaseModel):
@@ -216,11 +216,11 @@ class LocationState(BaseModel):
     id: str
     name: str
     description: str
-    attributes: dict[str, str] = Field(default_factory=dict)
+    attributes: dict[str, str]
     # 单向听觉邻接：若 A.neighbors 包含 B，代表 B 处的大动静（loud 事件）能传到 A 处。
-    neighbors: list[str] = Field(default_factory=list)
+    neighbors: list[str]
     # 行走出口：若 A.exits 包含 B，代表角色可以从 A 直接移动到 B。
-    exits: list[str] = Field(default_factory=list)
+    exits: list[str]
 
     @classmethod
     def from_card(cls, card: LocationCard) -> LocationState:
@@ -230,6 +230,8 @@ class LocationState(BaseModel):
             name=card.name,
             description=card.description,
             attributes=dict(card.attributes),
+            neighbors=[],
+            exits=[],
         )
 
 
@@ -493,7 +495,13 @@ class WorldState(BaseModel):
         location = self.resolve_location(location_id)
         if location is None:
             return Rejected(f"spawn_item {name} at {location_id}", f"未知地点：{location_id}")
-        item = ItemState(name=name, location_id=location.id, holder=holder, attributes=attributes)
+        item = ItemState(
+            name=name,
+            location_id=location.id,
+            holder=holder,
+            container=None,
+            attributes=attributes,
+        )
         outcome = self._place_item(item, location, holder)
         if isinstance(outcome, Rejected):
             return outcome
@@ -696,10 +704,21 @@ class WorldState(BaseModel):
         self.characters[card.name] = CharacterState(
             card=card,
             goal_tree=tree,
+            goal_history=[],
             location_id=target.id,
             next_free=self.clock,
+            attributes={},
+            memories=[],
+            standing=None,
+            waiting=None,
+            directive=None,
             # 运行期动态加入的角色默认允许退场。
             retirable=True,
+            goal_invincible=False,
+            presence="present",
+            departed_at=None,
+            last_location_id=None,
+            depart_note=None,
         )
         return Applied(f"spawn_character {card.name} @ {target.id}")
 
@@ -912,12 +931,24 @@ def initial_state(config: WorldConfig) -> WorldState:
             spec.card.name: CharacterState(
                 card=spec.card,
                 goal_tree=spec.goal_tree,
+                goal_history=[],
                 location_id=spec.location_id,
                 next_free=Minutes(0),
+                attributes={},
+                # 将角色设定中的过往经历作为初始记忆写入（时间戳为 0），与运行期新增记忆统一管理。
+                memories=[
+                    MemoryEntry(t=Minutes(0), text=text, source_ids=())
+                    for text in spec.card.memories
+                ],
+                standing=None,
+                waiting=None,
+                directive=None,
                 retirable=spec.retirable,
                 goal_invincible=spec.goal_invincible,
-                # 将角色设定中的过往经历作为初始记忆写入（时间戳为 0），与运行期新增记忆统一管理。
-                memories=[MemoryEntry(t=Minutes(0), text=text) for text in spec.card.memories],
+                presence="present",
+                departed_at=None,
+                last_location_id=None,
+                depart_note=None,
             )
             for spec in config.characters
         },
@@ -926,6 +957,7 @@ def initial_state(config: WorldConfig) -> WorldState:
                 name=spec.name,
                 location_id=spec.location_id,
                 holder=spec.holder,
+                container=None,
                 attributes=spec.attributes,
             )
             for spec in config.items

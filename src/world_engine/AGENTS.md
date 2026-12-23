@@ -7,7 +7,7 @@
 ```
 schemas.py     仅依赖 Pydantic；定义数据模型（世界观 / 讲述者 / 目标树 / 容量上限 / 策略开关）、大模型输出结构与 14 种 StateChange（含 depart / return，frozen + extra=forbid）
 state.py       ← schemas；WorldState 状态机：apply_change 按 Entity / Goal / Roster / Presence / Timer 分发，是状态变更的唯一准入关卡；离场者保留档案、目标、记忆与持有物，characters_at / items_at 统一过滤；地点 description 更新同样走 set_attribute
-events.py      ← schemas + state；只追加事件流（action / environment / speech / goal / narrative）、goal_milestone_event、event_visible_to 感知过滤（新事件在发生时冻结 present_names / nearby_names，旧事件缺字段才按地点与邻接 loud 兼容；private 只给当事人，render_events 截断至 80 字并加“（隔处传来）”前缀；narrative 重放使用实际结果）
+events.py      ← schemas + state；只追加事件流（action / environment / speech / goal / narrative）、goal_milestone_event、event_visible_to 感知过滤（事件在发生时冻结 present_names / nearby_names，只对名单内的人可见；private 只给当事人，render_events 截断至 80 字并加“（隔处传来）”前缀；narrative 重放使用实际结果）
 memory.py      ← state；角色记忆追加与超限摘要压缩
 scheduling.py  ← events + schemas + state；确定性调度：next_boundary、fire_due_timers、fire_world_triggers、wake_due_waiters、wake_matching_waiters，不调用大模型
 director.py    ← events + schemas；目标判定与里程碑（settle_goal_change）、待收口主线（pending_resolutions）、死胡同主线挂起（enforce_exhausted_mains）、意图纠偏（apply_director_verdict）

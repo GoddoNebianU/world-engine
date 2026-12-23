@@ -57,7 +57,15 @@ _BASE: dict[str, object] = {
             "traits": {},
             "memories": [],
             "location": "room",
-            "goal": {"main": {"text": "测试主线", "close_on_subgoals": True}},
+            "goal": {
+                "main": {"text": "测试主线", "close_on_subgoals": True},
+                "steps": [
+                    {
+                        "text": "完成测试步骤。",
+                        "check": {"kind": "depart", "subject": "甲"},
+                    }
+                ],
+            },
             "retirable": True,
             "goal_invincible": False,
         },
@@ -68,7 +76,15 @@ _BASE: dict[str, object] = {
             "traits": {},
             "memories": [],
             "location": "room",
-            "goal": {"main": {"text": "乙的主线", "close_on_subgoals": True}},
+            "goal": {
+                "main": {"text": "乙的主线", "close_on_subgoals": True},
+                "steps": [
+                    {
+                        "text": "完成测试步骤。",
+                        "check": {"kind": "depart", "subject": "甲"},
+                    }
+                ],
+            },
             "retirable": True,
             "goal_invincible": False,
         },
@@ -329,7 +345,15 @@ def test_bundled_config_loads(name: str, cast_size: int, minutes: list[int]) -> 
     assert [timer.at for timer in config.story.timers] == minutes
 
 
-def test_goal_rejects_unknown_listener(tmp_path: Path) -> None:
+def test_goal_without_steps_rejected(tmp_path: Path) -> None:
+    payload = _mutated()
+    goal = cast("dict[str, object]", _entry(payload, "characters", 0)["goal"])
+    _ = goal.pop("steps")
+    with pytest.raises(ConfigError, match="steps"):
+        _ = load_config(_config_file(tmp_path, payload))
+
+
+def test_goal_rejects_unknown_audience(tmp_path: Path) -> None:
     payload = _mutated()
     _entry(payload, "characters", 0)["goal"] = {
         "main": {"text": "归还钥匙", "close_on_subgoals": True},

@@ -11,7 +11,7 @@
 四个模型角色负责故事推进。引擎负责调度时间、校验变更和保存结果。
 
 - **思考者**根据自己的经历、目标和所见所闻提出行动。
-- **裁决者**结合同时发生的行动，提交发言、听者、耗时和物理变更。
+- **裁决者**结合同时发生的行动，提交发言、对话对象、可见性、耗时和物理变更。
 - **叙事者**把通过校验的公开事实写成正文。正文只供阅读。
 - **导演**引用公开记录评估目标和张力，必要时下发纠偏指令。
 
@@ -129,11 +129,11 @@ uv run world-engine resume <存档名> --steps 4
 
 ## 如何核对一段剧情
 
-例如有人说“我马上开车走”。查阅 `events.jsonl` 中的 `result` 可确认他讲过这句话。只有 `effects` 中实际出现该角色的 `depart`，才表示他离开模拟区域。物品变更的 `actor` 指明谁实际操作，等待该人行动的目击者据此唤醒。角色跨地点用 `move`，只能沿当前地点的 `exits` 直接前往，已持有的物品自动同行。剧本可在出口地点设置 `"attributes": {"出口": "是"}`，限制其他地点直接离场。不标出口的旧剧本保留原行为。
+例如有人说“我马上开车走”。查阅 `events.jsonl` 中的 `result` 可确认他讲过这句话。只有 `effects` 中实际出现该角色的 `depart`，才表示他离开模拟区域。物品变更的 `actor` 指明谁实际操作，等待该人行动的目击者据此唤醒。角色跨地点用 `move`，只能沿当前地点的 `exits` 直接前往，已持有的物品自动同行。剧本可在出口地点设置 `"attributes": {"出口": "是"}`，限制其他地点直接离场。
 
-- `prose` 只供读者阅读。旧事件没有此字段时可阅读 `result`。旧存档不追溯重建物理变更。
-- `present_names`、`nearby_names` 固定当时的听众。空数组表示无人，旧存档缺失时按地点兼容处理。私语使用私有 `speech` 事件。
-- 记忆的 `source_ids` 对应从 1 开始的事件序号。读档时检查越界和越权引用。初始记忆和旧记忆允许没有来源。完整存档和运行日志包含私密内容。
+- `prose` 只供读者阅读；`result` 是公开记录的事实来源。
+- `present_names`、`nearby_names` 固定当时的听众，空数组表示无人。私语使用私有 `speech` 事件。
+- 记忆的 `source_ids` 对应从 1 开始的事件序号。读档时检查越界和越权引用；初始记忆没有来源，运行期记忆必须引用有效来源。完整存档和运行日志包含私密内容。
 
 ## 剧本配置
 
@@ -207,7 +207,18 @@ uv run world-engine resume <存档名> --steps 4
         "main": {
           "text": "离店前查明昨天丢在这家店里的手稿如今在谁手里",
           "close_on_subgoals": true
-        }
+        },
+        "steps": [
+          {
+            "text": "找回缺页的手稿。",
+            "check": {
+              "kind": "move",
+              "subject": "缺页的手稿",
+              "to_location": "cafe_main",
+              "holder": "福尔摩斯"
+            }
+          }
+        ]
       },
       "retirable": true,
       "goal_invincible": false
@@ -238,7 +249,7 @@ uv run world-engine resume <存档名> --steps 4
 - `dynamics`：角色、地点、物品的数量上限，`null` 表示不限；`item_lifecycle` 控制裁决者能否增删物品。
 - `story`：`arc` 是只给导演看的剧情脊柱；`timers` 是到点触发的环境事件；`triggers` 是按事件条件触发的一次性事件；`casting` 是角色走向提示。`timers` 与 `triggers` 的 `id` 共享命名空间。
 - `locations`：`id` 唯一；`room` 用于阻止同一物理房间拆成多个地点，重复会报错；`neighbors` 是单向听觉邻接；`exits` 是角色可直接前往的地点列表；`attributes` 中的 `留场原因` 会注入叙事，说明角色暂时不能离开的现实原因。
-- `characters`：`speech_style` 可为 `null`；`memories` 是初始长期记忆；`traits` 为自由键值对；`goal.main.text` 与 `goal.main.close_on_subgoals` 必填；`retirable: false` 锁定角色；`goal_invincible: true` 锁定目标，节点不得失败或搁置，进行中的主线不可被替换。
+- `characters`：`speech_style` 可为 `null`；`memories` 是初始长期记忆；`traits` 为自由键值对；`goal.main.text`、`goal.main.close_on_subgoals` 与 `goal.steps` 必填，每个步骤都必须包含 `text` 与 `check`；`retirable: false` 锁定角色；`goal_invincible: true` 锁定目标，节点不得失败或搁置，进行中的主线不可被替换。
 - `items`：`holder` 可为 `null`。`attributes` 中以 `私密/` 开头的键只对持有者本人可见。
 
 ## 存档与恢复
@@ -259,7 +270,7 @@ saves/<run>/
   run.log                     # 运行日志，不进入 git
 ```
 
-- 首次创建存档或首次打开旧存档时执行 `git init`。
+- 创建存档时执行 `git init`；打开存档要求 `meta.json`、`world.json`、`items.json`、`events.jsonl`、`.git` 与 `.gitignore` 齐全。
 - 每次落盘执行 `git add -A` 和 `git commit`，提交信息包含步数与世界时间。
 - 运行失败时先保存当前世界状态、事件流和 `failure.json`，再退出；`failure.json` 包含异常类型、阶段、消息、堆栈、步数、世界时间与记录时间。
 - 下一次成功落盘会删除 `failure.json`；历史失败记录保留在 git 提交中。
@@ -268,9 +279,9 @@ saves/<run>/
 
 ## 目标树与动态世界
 
-每个角色有一棵目标树：一个主线目标和若干子目标。剧本可以在 `goal.steps` 中预设步骤，也可以只写主线，由角色在运行中拆解。每个新步骤都包含 `text` 和 `check`。旧存档中缺少条件的步骤仍可读取，但不会自动判定完成。`requires` 表示并行或串行依赖。
+每个角色有一棵目标树：一个主线目标和至少一个子目标。剧本必须在 `goal.steps` 中预设初始步骤，每个步骤都包含 `text` 和 `check`；运行期新立的主线仍由角色在下一拍补齐步骤。`requires` 表示并行或串行依赖。
 
-例如，以下条件要求乙听到甲在同一句承诺中提及两个词组。`topic` 精确限定议题，`terms` 仍须全部命中；新生成的对话目标必须填写具体 `topic`，旧存档缺少 `topic` 时按空字符串兼容。公开台词由现场所有角色听见，私语只对双方有效。这里检验的是承诺本身，实际交付还需单独的物品移动条件。
+例如，以下条件要求乙听到甲在同一句承诺中提及两个词组。`topic` 精确限定议题，`terms` 仍须全部命中；对话目标必须填写具体 `topic`。公开台词由现场所有角色听见，私语只对双方有效。这里检验的是承诺本身，实际交付还需单独的物品移动条件。
 
 ```json
 {"text":"向乙承诺归还钥匙","check":{"kind":"speech","speaker":"甲","audience":"乙","act":"commit","topic":"归还钥匙","terms":["还","钥匙"]}}

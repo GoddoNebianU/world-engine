@@ -348,13 +348,21 @@ class Engine:
         self._events.append(
             WorldEvent(
                 start=self._state.clock,
+                end=None,
                 step=self._state.step,
                 kind="action",
                 owner_name=subject,
                 intention=text,
                 result=text,
+                prose=None,
+                effects=[],
+                lines=[],
+                speakers=[],
                 location_id=location_id,
                 influenced_names=[subject],
+                visibility="public",
+                propagation="normal",
+                goal_node=None,
                 present_names=witnesses,
                 nearby_names=[],
             )
@@ -559,6 +567,7 @@ class Engine:
                     character.next_free = Minutes(state.clock + time_passed)
             event = WorldEvent(
                 start=state.clock,
+                end=None,
                 step=label,
                 kind="narrative",
                 owner_name=None,
@@ -573,6 +582,9 @@ class Engine:
                 speakers=[line.speaker for line in public],
                 location_id=proposal.location_id,
                 influenced_names=list(proposal.present),
+                visibility="public",
+                propagation="normal",
+                goal_node=None,
                 present_names=list(proposal.present),
                 nearby_names=[],
             )
@@ -585,15 +597,21 @@ class Engine:
                     continue
                 private = WorldEvent(
                     start=state.clock,
+                    end=None,
                     step=label,
                     kind="speech",
                     lines=[line],
                     owner_name=line.speaker,
                     intention="",
                     result=line.text,
+                    prose=None,
+                    effects=[],
+                    speakers=[],
                     location_id=proposal.location_id,
-                    visibility="private",
                     influenced_names=[line.addressee],
+                    visibility="private",
+                    propagation="normal",
+                    goal_node=None,
                     present_names=[line.speaker, line.addressee],
                     nearby_names=[],
                 )
@@ -807,13 +825,21 @@ class Engine:
             witnesses = sorted({c.name for c in state.characters_at(character.location_id)})
             event = WorldEvent(
                 start=state.clock,
+                end=None,
                 step=label,
                 kind="action",
                 owner_name=name,
                 intention=f"{name}前往{destination.name}",
                 result=text,
+                prose=None,
+                effects=[],
+                lines=[],
+                speakers=[],
                 location_id=character.location_id,
                 influenced_names=[name],
+                visibility="public",
+                propagation="normal",
+                goal_node=None,
                 present_names=witnesses,
                 nearby_names=[],
             )

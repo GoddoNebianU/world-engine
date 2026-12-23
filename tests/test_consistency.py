@@ -140,8 +140,14 @@ def test_depart_state_validation_preserves_goal_and_hides_away() -> None:
 def test_depart_clears_plans_waits_directives_but_keeps_goal_and_memories() -> None:
     state = initial_state(_two_scene_world())
     jia = state.characters["甲"]
-    jia.standing = StandingIntention(text="继续喝茶。", born=Minutes(0), horizon=Minutes(15))
-    jia.waiting = WaitingState(kind="any", until=Minutes(10))
+    jia.standing = StandingIntention(
+        text="继续喝茶。",
+        targets=[],
+        born=Minutes(0),
+        horizon=Minutes(15),
+        from_player=False,
+    )
+    jia.waiting = WaitingState(kind="any", location=None, subject=None, until=Minutes(10))
     jia.directive = "导演纠偏。"
     old_memories = list(jia.memories)
     old_goal = jia.goal_tree
@@ -260,13 +266,10 @@ def test_return_next_free_never_regresses() -> None:
     assert state.characters["甲"].next_free == 20
 
 
-def test_away_state_roundtrip_and_old_save_defaults(
-    world_config: WorldConfig, fake_llm: FakeLLM, tmp_path: Path
-) -> None:
+def test_away_state_roundtrip(world_config: WorldConfig, fake_llm: FakeLLM, tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     engine = Engine(world_config, fake_llm, store)
     assert isinstance(engine.depart_character("甲"), Applied)
-    # 直接持久化已离场状态，检查往返与旧存档兼容。
     store.persist_state(engine.state())
     resumed = Engine.resume(world_config, fake_llm, store)
     jia = resumed.state().characters["甲"]
@@ -277,17 +280,6 @@ def test_away_state_roundtrip_and_old_save_defaults(
     assert isinstance(resumed.return_character("甲", "room"), Applied)
     assert {item.name for item in resumed.state().items_at("room")} >= {"茶杯"}
 
-    path = tmp_path / "run1" / "characters" / "甲.json"
-    data = cast("dict[str, object]", json.loads(path.read_text("utf-8")))
-    for key in ("presence", "departed_at", "last_location_id", "depart_note"):
-        _ = data.pop(key)
-    _ = path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    rebuilt = store.load_state().characters["甲"]
-    assert rebuilt.presence == "present"
-    assert rebuilt.departed_at is None
-    assert rebuilt.last_location_id is None
-    assert rebuilt.depart_note is None
-
 
 # ---------------------------------------------------------------------------
 # 事件发生时冻结听众
@@ -296,16 +288,23 @@ def test_away_state_roundtrip_and_old_save_defaults(
 def _audience_event(**updates: object) -> WorldEvent:
     base = WorldEvent(
         start=Minutes(0),
+        end=None,
         step=1,
         kind="speech",
         owner_name="乙",
         intention="低语。",
         result="低语。",
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id="room",
         influenced_names=[],
+        visibility="public",
+        propagation="loud",
+        goal_node=None,
         present_names=["乙", "甲"],
         nearby_names=["丙"],
-        propagation="loud",
     )
     return base.model_copy(update=updates)
 
@@ -328,44 +327,56 @@ def test_new_mainline_inherits_close_on_subgoals_setting() -> None:
 
 def test_frozen_audience_blocks_later_arrivals_and_empty_means_nobody() -> None:
     event = _audience_event()
-    assert event_visible_to(event, "甲", "room")
-    assert event_visible_to(event, "甲", "hall")  # 当时在场，后来搬走仍可回看自己见过的
-    assert event_visible_to(event, "丙", "hall", viewer_neighbors=frozenset({"room"}))
-    assert not event_visible_to(event, "丁", "room")  # 后来搬到同地点也不能回看
+    assert event_visible_to(event, "甲")
+    assert event_visible_to(event, "丙")
+    assert not event_visible_to(event, "丁")  # 后来搬到同地点也不能回看
     empty = event.model_copy(update={"present_names": [], "nearby_names": []})
-    assert not event_visible_to(empty, "甲", "room")
-    assert not event_visible_to(empty, "丙", "hall", viewer_neighbors=frozenset({"room"}))
+    assert not event_visible_to(empty, "甲")
+    assert not event_visible_to(empty, "丙")
     private = event.model_copy(update={"visibility": "private"})
-    assert not event_visible_to(private, "甲", "room")
+    assert not event_visible_to(private, "甲")
     involved = private.model_copy(update={"influenced_names": ["甲"]})
-    assert event_visible_to(involved, "甲", "hall")
-    legacy = event.model_copy(update={"present_names": None, "nearby_names": None})
-    assert event_visible_to(legacy, "丁", "room")  # 旧事件缺字段才走地点兼容
-    assert not event_visible_to(legacy, "丁", "hall")
+    assert event_visible_to(involved, "甲")
 
 
 def test_scene_history_hides_old_talk_from_newcomer() -> None:
     old = WorldEvent(
         start=Minutes(0),
+        end=None,
         step=1,
         kind="narrative",
         owner_name=None,
         intention="乙：说话。",
         result="乙说了旧事。",
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id="room",
         influenced_names=["乙"],
+        visibility="public",
+        propagation="normal",
+        goal_node=None,
         present_names=["乙"],
         nearby_names=[],
     )
     arrival = WorldEvent(
         start=Minutes(5),
+        end=None,
         step=2,
         kind="action",
         owner_name="甲",
         intention="甲前往房间",
         result="甲从大厅来到房间。",
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id="room",
         influenced_names=["甲"],
+        visibility="public",
+        propagation="normal",
+        goal_node=None,
         present_names=["乙", "甲"],
         nearby_names=[],
     )
@@ -628,7 +639,13 @@ def _two_scene_world() -> WorldConfig:
                 location_id="room",
                 goal_tree=GoalTree(
                     main=MainGoal(text="目标甲"),
-                    subs=[SubGoal(id="子甲", text="甲的子目标。")],
+                    subs=[
+                        SubGoal(
+                            id="子甲",
+                            text="甲的子目标。",
+                            check=DepartSubject(subject="甲"),
+                        )
+                    ],
                 ),
                 retirable=True,
                 goal_invincible=False,

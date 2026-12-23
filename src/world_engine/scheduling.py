@@ -87,12 +87,7 @@ def wake_matching_waiters(
             continue
         if not any(
             _axis_matches(event, wait.kind, wait.location, wait.subject)
-            and event_visible_to(
-                event,
-                character.name,
-                character.location_id,
-                viewer_neighbors=frozenset(state.locations[character.location_id].neighbors),
-            )
+            and event_visible_to(event, character.name)
             for event in events
         ):
             continue

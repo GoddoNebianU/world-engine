@@ -1,4 +1,4 @@
-"""目录式存档存储测试：落盘往返、状态重建与玩家手动改档兼容。"""
+"""目录式存档存储测试：落盘往返、状态重建与玩家手动改档。"""
 
 from __future__ import annotations
 
@@ -69,19 +69,11 @@ def test_persist_and_rebuild_roundtrip(tmp_path: Path, world_config: WorldConfig
     assert rebuilt.model_dump() == state.model_dump()
 
 
-def test_goal_invincible_roundtrip_and_old_save_default(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
+def test_goal_invincible_roundtrip(tmp_path: Path, world_config: WorldConfig) -> None:
     store, state = _save(tmp_path, world_config)
     state.characters["甲"].goal_invincible = True
     store.persist_state(state)
     assert store.load_state().characters["甲"].goal_invincible is True
-
-    path = tmp_path / "run1" / "characters" / "甲.json"
-    data = cast("dict[str, object]", json.loads(path.read_text("utf-8")))
-    _ = data.pop("goal_invincible")
-    _ = path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    assert store.load_state().characters["甲"].goal_invincible is False
 
 
 def test_save_layout_is_one_file_per_entity(tmp_path: Path, world_config: WorldConfig) -> None:
@@ -230,90 +222,9 @@ def test_storyteller_persists_and_rebuilds(tmp_path: Path, world_config: WorldCo
     assert rebuilt.storyteller.tendency == "克制冷峻。"
 
 
-def test_world_file_without_storyteller_key_loads_as_none(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, state = _save(tmp_path, world_config)
-    store.persist_state(state)
-    # 旧版存档的 world.json 没有该键：手写一份旧格式仍可加载。
-    _ = (tmp_path / "run1" / "world.json").write_text(
-        '{"clock": 0, "day_start_minutes": 1280, "step": 0}', encoding="utf-8"
-    )
-
-    assert store.load_state().storyteller is None
-
-
 def test_open_requires_core_files(tmp_path: Path) -> None:
     with pytest.raises(StoreError):
         _ = RunStore.open(tmp_path, "no-such-save")
-
-
-def test_legacy_listener_event_migrates_without_widening_visibility(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, _state = _save(tmp_path, world_config)
-    root = tmp_path / "run1"
-    legacy_private = {
-        "start": 0,
-        "step": 1,
-        "kind": "speech",
-        "owner_name": "甲",
-        "intention": "",
-        "result": "私下说。",
-        "location_id": "room",
-        "influenced_names": ["乙"],
-        "visibility": "private",
-        "present_names": ["甲", "乙"],
-        "lines": [
-            {
-                "speaker": "甲",
-                "listener": "乙",
-                "text": "私下说。",
-                "act": "state",
-                "topic": "秘密",
-            }
-        ],
-    }
-    legacy_public = {
-        "start": 1,
-        "step": 2,
-        "kind": "narrative",
-        "owner_name": None,
-        "intention": "",
-        "result": "甲：「公开说。」",
-        "location_id": "room",
-        "influenced_names": ["甲", "乙"],
-        "visibility": "public",
-        "present_names": ["甲", "乙"],
-        "lines": [
-            {
-                "speaker": "甲",
-                "listener": None,
-                "text": "公开说。",
-                "act": "state",
-                "topic": "公开事项",
-            }
-        ],
-    }
-    path = root / "events.jsonl"
-    _ = path.write_text(
-        json.dumps(legacy_private, ensure_ascii=False)
-        + "\n"
-        + json.dumps(legacy_public, ensure_ascii=False)
-        + "\n",
-        encoding="utf-8",
-    )
-    loaded = list(store.load_events())
-    private_line = loaded[0].lines[0]
-    public_line = loaded[1].lines[0]
-    assert private_line.addressee == "乙"
-    assert private_line.visibility == "private"
-    assert public_line.addressee is None
-    assert public_line.visibility == "public"
-    dumped = private_line.model_dump_json()
-    assert '"listener"' not in dumped
-    assert '"addressee":"乙"' in dumped
-    assert '"visibility":"private"' in dumped
 
 
 def test_new_save_starts_with_empty_event_log(tmp_path: Path, world_config: WorldConfig) -> None:
@@ -323,21 +234,6 @@ def test_new_save_starts_with_empty_event_log(tmp_path: Path, world_config: Worl
     assert len(store.load_events()) == 0
     store.persist_state(state)
     assert len(store.load_events()) == 0
-
-
-def test_open_recovers_save_interrupted_before_first_event(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, state = _save(tmp_path, world_config)
-    store.persist_state(state)
-    path = tmp_path / "run1" / "events.jsonl"
-    _ = path.unlink()
-
-    reopened = RunStore.open(tmp_path, "run1")
-    assert len(reopened.load_events()) == 0
-    assert reopened.load_state().step == 0
-    assert reopened.flush_events(EventLog()) == 0
-    assert path.exists()
 
 
 def test_create_refuses_existing_directory(tmp_path: Path, world_config: WorldConfig) -> None:
@@ -411,19 +307,6 @@ def test_location_neighbors_survive_roundtrip(tmp_path: Path, world_config: Worl
     assert rebuilt.locations["hall"].neighbors == []
 
 
-def test_location_file_without_neighbors_key_loads_empty(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, state = _save(tmp_path, world_config)
-    store.persist_state(state)
-    # 旧版存档的地点文件没有该键：手写一份旧格式仍可加载。
-    _ = (tmp_path / "run1" / "locations" / "room.json").write_text(
-        '{"id": "room", "name": "房间", "description": "一个安静的房间。"}', encoding="utf-8"
-    )
-
-    assert store.load_state().locations["room"].neighbors == []
-
-
 def test_timers_survive_roundtrip(tmp_path: Path, world_config: WorldConfig) -> None:
     store, state = _save(tmp_path, world_config)
     assert isinstance(
@@ -442,35 +325,16 @@ def test_timers_survive_roundtrip(tmp_path: Path, world_config: WorldConfig) -> 
     assert rebuilt.timers[0].propagation == "loud"
 
 
-def test_world_file_without_timers_key_loads_empty(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, state = _save(tmp_path, world_config)
-    store.persist_state(state)
-    # 旧版存档的 world.json 没有该键：手写一份旧格式仍可加载。
-    _ = (tmp_path / "run1" / "world.json").write_text(
-        '{"clock": 0, "day_start_minutes": 1280, "step": 0}', encoding="utf-8"
-    )
-
-    assert store.load_state().timers == []
-
-
 def test_rebuild_rejects_dangling_timer_location(tmp_path: Path, world_config: WorldConfig) -> None:
     store, state = _save(tmp_path, world_config)
     store.persist_state(state)
     # 用户手改 world.json：定时器指向不存在的地点，重建时报出文件与字段。
-    _ = (tmp_path / "run1" / "world.json").write_text(
-        json.dumps(
-            {
-                "clock": 0,
-                "day_start_minutes": 1280,
-                "step": 0,
-                "timers": [{"at": 120, "text": "钟声。", "location_id": "nowhere"}],
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    path = tmp_path / "run1" / "world.json"
+    world = cast("dict[str, object]", json.loads(path.read_text("utf-8")))
+    world["timers"] = [
+        {"at": 120, "text": "钟声。", "location_id": "nowhere", "propagation": "normal"}
+    ]
+    _ = path.write_text(json.dumps(world, ensure_ascii=False), encoding="utf-8")
 
     with pytest.raises(StoreError, match=r"world\.json 定时器指向未知地点 nowhere"):
         _ = store.load_state()
@@ -486,19 +350,6 @@ def test_relations_survive_roundtrip(tmp_path: Path, world_config: WorldConfig) 
     assert rebuilt.relations == {"甲": "乙的旧识。"}
 
 
-def test_world_file_without_relations_key_loads_empty(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, state = _save(tmp_path, world_config)
-    store.persist_state(state)
-    # 旧版存档的 world.json 没有该键：手写一份旧格式仍可加载。
-    _ = (tmp_path / "run1" / "world.json").write_text(
-        '{"clock": 0, "day_start_minutes": 1280, "step": 0}', encoding="utf-8"
-    )
-
-    assert store.load_state().relations == {}
-
-
 def test_waiting_survives_roundtrip(tmp_path: Path, world_config: WorldConfig) -> None:
     store, state = _save(tmp_path, world_config)
     state.characters["甲"].waiting = WaitingState(
@@ -512,20 +363,6 @@ def test_waiting_survives_roundtrip(tmp_path: Path, world_config: WorldConfig) -
     )
 
 
-def test_character_file_without_waiting_key_loads_none(
-    tmp_path: Path, world_config: WorldConfig
-) -> None:
-    store, state = _save(tmp_path, world_config)
-    store.persist_state(state)
-    # 旧版存档的角色文件没有该键：去掉后再加载仍兼容，零迁移。
-    path = tmp_path / "run1" / "characters" / "甲.json"
-    edited = CharacterState.model_validate_json(path.read_text("utf-8")).model_dump(mode="json")
-    edited.pop("waiting")
-    _ = path.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
-
-    assert store.load_state().characters["甲"].waiting is None
-
-
 def test_director_directive_and_player_origin_survive_roundtrip(
     tmp_path: Path, world_config: WorldConfig
 ) -> None:
@@ -534,6 +371,7 @@ def test_director_directive_and_player_origin_survive_roundtrip(
     state.characters["甲"].directive = "翻查台账，确认手稿去向。"
     state.characters["乙"].standing = StandingIntention(
         text="乙按玩家说的做。",
+        targets=[],
         born=Minutes(0),
         horizon=Minutes(30),
         from_player=True,
@@ -556,13 +394,23 @@ def test_load_rejects_private_or_missing_memory_source(
     events.append(
         WorldEvent(
             start=Minutes(0),
+            end=None,
             step=1,
             owner_name="乙",
             kind="action",
             visibility="private",
             intention="",
             result="秘密。",
+            prose=None,
+            effects=[],
+            lines=[],
+            speakers=[],
             location_id="room",
+            influenced_names=[],
+            propagation="normal",
+            goal_node=None,
+            present_names=["乙"],
+            nearby_names=[],
         )
     )
     _ = store.flush_events(events)
@@ -576,8 +424,12 @@ def test_load_rejects_private_or_missing_memory_source(
 
 def test_container_roundtrip_rejects_cycle(tmp_path: Path, world_config: WorldConfig) -> None:
     store, state = _save(tmp_path, world_config)
-    state.items["箱"] = ItemState(name="箱", location_id="room")
-    state.items["袋"] = ItemState(name="袋", location_id="room", container="箱")
+    state.items["箱"] = ItemState(
+        name="箱", location_id="room", holder=None, container=None, attributes={}
+    )
+    state.items["袋"] = ItemState(
+        name="袋", location_id="room", holder=None, container="箱", attributes={}
+    )
     store.persist_state(state)
     rebuilt = store.load_state()
     assert rebuilt.items["袋"].container == "箱"

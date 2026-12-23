@@ -207,12 +207,12 @@ def _fulfilled(state: WorldState, check: GoalCheck, event: WorldEvent) -> bool:
         return event.visibility == "public" and any(
             _matches_check(state, check, e) for e in event.effects
         )
-    if check.audience not in (event.present_names or []):
+    if check.audience not in event.present_names:
         return False
     return any(
         line.speaker == check.speaker
         and line.act == check.act
-        and (not check.topic or line.topic == check.topic)
+        and line.topic == check.topic
         and all(term in line.text for term in check.terms)
         and (
             event.visibility == "public"
@@ -233,10 +233,10 @@ def observed_completions(state: WorldState, event: WorldEvent) -> list[UpdateGoa
             status="completed",
             note=f"第{event.step}拍在{event.location_id}核实。",
         )
-        for name in event.present_names or []
+        for name in event.present_names
         if (tree := state.characters[name].goal_tree).main.status == "active"
         for step in tree.ready()
-        if step.check is not None and _fulfilled(state, step.check, event)
+        if _fulfilled(state, step.check, event)
     ]
 
 

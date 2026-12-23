@@ -53,7 +53,15 @@ _SCRIPT: dict[str, object] = {
             "traits": {},
             "memories": [],
             "location": "room",
-            "goal": {"main": {"text": "测试主线", "close_on_subgoals": True}},
+            "goal": {
+                "main": {"text": "测试主线", "close_on_subgoals": True},
+                "steps": [
+                    {
+                        "text": "完成测试步骤。",
+                        "check": {"kind": "depart", "subject": "甲"},
+                    }
+                ],
+            },
             "retirable": True,
             "goal_invincible": False,
         }

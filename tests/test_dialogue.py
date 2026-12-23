@@ -31,17 +31,24 @@ def _event(line: Speech, people: tuple[str, ...] = ("甲", "乙")) -> WorldEvent
     """构造发言时的听众快照。"""
     private = line.visibility == "private"
     return WorldEvent(
-        step=1,
         start=Minutes(0),
+        end=None,
+        step=1,
         kind="speech" if private else "narrative",
         owner_name=line.speaker if private else None,
         intention="",
         result=line.text,
-        location_id="room",
+        prose=None,
+        effects=[],
         lines=[line],
+        speakers=[],
+        location_id="room",
         influenced_names=[line.addressee] if private and line.addressee else list(people),
         visibility="private" if private else "public",
+        propagation="normal",
+        goal_node=None,
         present_names=list(people),
+        nearby_names=[],
     )
 
 
@@ -67,7 +74,7 @@ def test_reversal_reopens_choice_and_replaces_summary() -> None:
 def test_private_agreement_does_not_silence_new_witness() -> None:
     private = _PROMISE.model_copy(update={"addressee": "乙", "visibility": "private"})
     log = EventLog([_event(private)])
-    assert not settled_text(log.perceive("丙", "room")).startswith("-")
+    assert not settled_text(log.perceive("丙")).startswith("-")
     assert fresh_lines(log, ["甲", "丙"], [_REPLY]) == [_REPLY]
 
 
@@ -204,16 +211,24 @@ def test_request_cannot_complete_physical_move_goal(world_config: WorldConfig) -
     change = MoveSubject(actor="乙", subject="茶杯", to_location="room", holder="乙")
     assert isinstance(state.apply_change(change), Applied)
     physical = WorldEvent(
-        step=1,
         start=Minutes(0),
+        end=None,
+        step=1,
         kind="narrative",
         owner_name=None,
         intention="乙接过茶杯。",
         result="茶杯交由乙持有。",
-        location_id="room",
+        prose=None,
         effects=[change],
+        lines=[],
+        speakers=[],
+        location_id="room",
+        influenced_names=[],
         visibility="public",
+        propagation="normal",
+        goal_node=None,
         present_names=["甲", "乙"],
+        nearby_names=[],
     )
     updates = observed_completions(state, physical)
     assert [update.subject for update in updates] == ["甲"]
@@ -234,16 +249,22 @@ def test_private_speech_check_only_notifies_participants(world_config: WorldConf
         text="我答应你。",
     )
     private = WorldEvent(
-        step=1,
         start=Minutes(0),
+        end=None,
+        step=1,
         kind="speech",
         owner_name="乙",
         intention="",
         result=line.text,
-        location_id="room",
+        prose=None,
+        effects=[],
         lines=[line],
+        speakers=[],
+        location_id="room",
         influenced_names=["甲"],
         visibility="private",
+        propagation="normal",
+        goal_node=None,
         present_names=["乙", "甲"],
         nearby_names=[],
     )

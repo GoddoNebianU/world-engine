@@ -18,13 +18,13 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from world_engine.events import EventLog, event_visible_to
 from world_engine.schemas import (  # pydantic builds fields from these at runtime
-    StoryBrief,
-    StorytellerCard,
-    WorldLimits,
-    WorldPolicies,
-    WorldTimer,
-    WorldTrigger,
-    Worldview,
+    StoryBrief,  # noqa: TC001
+    StorytellerCard,  # noqa: TC001
+    WorldLimits,  # noqa: TC001
+    WorldPolicies,  # noqa: TC001
+    WorldTimer,  # noqa: TC001
+    WorldTrigger,  # noqa: TC001
+    Worldview,  # noqa: TC001
 )
 from world_engine.state import CharacterState, ItemState, LocationState, Minutes, WorldState
 
@@ -60,15 +60,15 @@ class _WorldFile(BaseModel):
     clock: Minutes
     day_start_minutes: int = Field(ge=0, le=24 * 60 - 1)
     step: int = Field(ge=0)
-    worldview: Worldview | None = None
-    storyteller: StorytellerCard | None = None
-    relations: dict[str, str] = Field(default_factory=dict)
-    limits: WorldLimits = Field(default_factory=WorldLimits)
-    policies: WorldPolicies = Field(default_factory=WorldPolicies)
-    last_tension: int | None = Field(default=None, ge=0, le=100)
-    timers: list[WorldTimer] = Field(default_factory=list)
-    world_triggers: list[WorldTrigger] = Field(default_factory=list)
-    story: StoryBrief | None = None
+    worldview: Worldview | None
+    storyteller: StorytellerCard | None
+    relations: dict[str, str]
+    limits: WorldLimits
+    policies: WorldPolicies
+    last_tension: int | None = Field(ge=0, le=100)
+    timers: list[WorldTimer]
+    world_triggers: list[WorldTrigger]
+    story: StoryBrief | None
 
 
 class _ItemsFile(BaseModel):
@@ -76,7 +76,7 @@ class _ItemsFile(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
-    items: list[ItemState] = Field(default_factory=list)
+    items: list[ItemState]
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,18 +124,15 @@ class RunStore:
 
     @classmethod
     def open(cls, saves_root: Path, run_name: str) -> RunStore:
-        """打开已有存档目录；若核心文件缺失则抛出 ``StoreError``。
-
-        ``events.jsonl`` 允许缺失：在首个事件产生前被中断的旧存档没有该文件，
-        按空事件流恢复即可继续运行。旧存档首次打开时会补建 git 仓库。
-        """
+        """打开已有存档目录；若核心文件缺失则抛出 ``StoreError``。"""
         root = saves_root / run_name
-        for required in ("meta.json", "world.json"):
+        for required in ("meta.json", "world.json", "items.json", "events.jsonl"):
             if not (root / required).exists():
                 raise StoreError(root / required, "存档文件缺失")
-        if not (root / ".git").exists():
-            _write_gitignore(root)
-            _ = _git(root, "init", "-q")
+        if not (root / ".git").is_dir():
+            raise StoreError(root / ".git", "存档文件缺失")
+        if not (root / ".gitignore").exists():
+            raise StoreError(root / ".gitignore", "存档文件缺失")
         return cls(root)
 
     def save_meta(self, meta: RunMeta) -> None:
@@ -220,13 +217,13 @@ class RunStore:
         return state
 
     def _check_memory_sources(self, state: WorldState) -> None:
-        """读档时拒绝引用不存在或当时无权感知的事件。旧记忆没有来源时保持兼容。"""
+        """读档时拒绝引用不存在或当时无权感知的事件；初始记忆可以没有来源。"""
         records = list(self.load_events())
         for person in (*state.characters.values(), *state.retired_characters.values()):
             for entry in person.memories:
                 for number in entry.source_ids:
                     if not (1 <= number <= len(records)) or not event_visible_to(
-                        records[number - 1], person.name, person.location_id
+                        records[number - 1], person.name
                     ):
                         raise StoreError(
                             self._root, f"{person.name} 的记忆来源无效或不可见：{number}"
@@ -270,7 +267,7 @@ class RunStore:
         """将尚未落盘的新事件追加写入 ``events.jsonl``。"""
         path = self._root / "events.jsonl"
         if not path.exists():
-            _ = path.touch()
+            raise StoreError(path, "存档文件缺失")
         return events.flush(path)
 
     def commit(self, message: str) -> None:
@@ -302,10 +299,8 @@ class RunStore:
         (self._root / "failure.json").unlink(missing_ok=True)
 
     def load_events(self) -> EventLog:
-        """读取完整的历史事件流；旧存档缺少 ``events.jsonl`` 时按空事件流处理。"""
+        """读取完整的历史事件流。"""
         path = self._root / "events.jsonl"
-        if not path.exists():
-            return EventLog()
         try:
             return EventLog.load(path)
         except OSError as err:

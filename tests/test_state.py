@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from world_engine.schemas import (
     AddSubGoal,
     CharacterCard,
+    DepartSubject,
     GoalStatus,
     GoalTree,
     LocationCard,
@@ -51,6 +52,8 @@ from world_engine.state import (
 if TYPE_CHECKING:
     from world_engine.config import WorldConfig
 
+_CHECK = DepartSubject(subject="甲")
+
 
 def _state(
     worldview: Worldview | None = None,
@@ -72,15 +75,34 @@ def _state(
 
 
 def _loc(id_: str, name: str, *, exits: list[str] | None = None) -> LocationState:
-    return LocationState(id=id_, name=name, description="描述。", exits=exits or [])
+    return LocationState(
+        id=id_,
+        name=name,
+        description="描述。",
+        attributes={},
+        neighbors=[],
+        exits=exits or [],
+    )
 
 
 def _char(name: str, location_id: str) -> CharacterState:
     return CharacterState(
         card=CharacterCard(name=name, persona="卡。"),
         goal_tree=GoalTree(main=MainGoal(text="目标。")),
+        goal_history=[],
         location_id=location_id,
+        next_free=Minutes(0),
+        attributes={},
+        memories=[],
+        standing=None,
+        waiting=None,
+        directive=None,
         retirable=True,
+        goal_invincible=False,
+        presence="present",
+        departed_at=None,
+        last_location_id=None,
+        depart_note=None,
     )
 
 
@@ -91,7 +113,9 @@ def _protected_state() -> WorldState:
 
 
 def _item(name: str, location_id: str, holder: str | None) -> ItemState:
-    return ItemState(name=name, location_id=location_id, holder=holder)
+    return ItemState(
+        name=name, location_id=location_id, holder=holder, container=None, attributes={}
+    )
 
 
 def test_update_goal_node_fields_and_unknown_node_rejected() -> None:
@@ -110,19 +134,27 @@ def test_update_goal_node_fields_and_unknown_node_rejected() -> None:
 def test_add_subgoal_and_dependency_rules() -> None:
     state = _state()
     assert isinstance(
-        state.apply_change(AddSubGoal(subject="甲", sub=SubGoal(id="一步", text="先做一步。"))),
+        state.apply_change(
+            AddSubGoal(subject="甲", sub=SubGoal(id="一步", text="先做一步。", check=_CHECK))
+        ),
         Applied,
     )
     duplicate = state.apply_change(
-        AddSubGoal(subject="甲", sub=SubGoal(id="一步", text="再来一步。"))
+        AddSubGoal(subject="甲", sub=SubGoal(id="一步", text="再来一步。", check=_CHECK))
     )
     assert isinstance(duplicate, Rejected)
     dangling = state.apply_change(
-        AddSubGoal(subject="甲", sub=SubGoal(id="二步", text="接着做。", requires=["ghost"]))
+        AddSubGoal(
+            subject="甲",
+            sub=SubGoal(id="二步", text="接着做。", check=_CHECK, requires=["ghost"]),
+        )
     )
     assert isinstance(dangling, Rejected)
     chained = state.apply_change(
-        AddSubGoal(subject="甲", sub=SubGoal(id="二步", text="接着做。", requires=["一步"]))
+        AddSubGoal(
+            subject="甲",
+            sub=SubGoal(id="二步", text="接着做。", check=_CHECK, requires=["一步"]),
+        )
     )
     assert isinstance(chained, Applied)
 
@@ -133,7 +165,7 @@ def test_set_mainline_archives_previous_tree() -> None:
         SetMainline(
             subject="甲",
             main=MainGoal(text="新主线"),
-            subs=[SubGoal(id="s1", text="子一")],
+            subs=[SubGoal(id="s1", text="子一", check=_CHECK)],
         )
     )
     assert isinstance(outcome, Applied)
@@ -149,7 +181,7 @@ def test_set_mainline_rejects_dangling_dependencies() -> None:
         SetMainline(
             subject="甲",
             main=MainGoal(text="新主线"),
-            subs=[SubGoal(id="s1", text="子一", requires=["ghost"])],
+            subs=[SubGoal(id="s1", text="子一", check=_CHECK, requires=["ghost"])],
         )
     )
     assert isinstance(outcome, Rejected)
@@ -182,7 +214,7 @@ def test_protected_character_rejects_blocked_subgoal_lifecycle() -> None:
         outcome = state.apply_change(
             AddSubGoal(
                 subject="甲",
-                sub=SubGoal(id=f"新增{status}", text="试图立项。", status=status),
+                sub=SubGoal(id=f"新增{status}", text="试图立项。", check=_CHECK, status=status),
             )
         )
         assert isinstance(outcome, Rejected)
@@ -190,7 +222,9 @@ def test_protected_character_rejects_blocked_subgoal_lifecycle() -> None:
         assert state.characters["甲"].goal_tree.find(f"新增{status}") is None
 
     assert isinstance(
-        state.apply_change(AddSubGoal(subject="甲", sub=SubGoal(id="子一", text="先做一步。"))),
+        state.apply_change(
+            AddSubGoal(subject="甲", sub=SubGoal(id="子一", text="先做一步。", check=_CHECK))
+        ),
         Applied,
     )
     denied = state.apply_change(UpdateGoal(subject="甲", node="子一", status="failed"))
@@ -217,7 +251,7 @@ def test_protected_character_cannot_replace_active_mainline() -> None:
         SetMainline(
             subject="甲",
             main=MainGoal(text="失败主线", status="failed"),
-            subs=[SubGoal(id="子一", text="子一。", status="suspended")],
+            subs=[SubGoal(id="子一", text="子一。", check=_CHECK, status="suspended")],
         )
     )
     assert isinstance(blocked_new, Rejected)
@@ -242,7 +276,10 @@ def test_mainline_auto_closes_only_on_clean_sweep() -> None:
         SetMainline(
             subject="甲",
             main=MainGoal(text="主线", close_on_subgoals=True),
-            subs=[SubGoal(id="s1", text="子一"), SubGoal(id="s2", text="子二")],
+            subs=[
+                SubGoal(id="s1", text="子一", check=_CHECK),
+                SubGoal(id="s2", text="子二", check=_CHECK),
+            ],
         )
     )
     _ = state.apply_change(UpdateGoal(subject="甲", node="s1", status="completed"))
@@ -556,7 +593,13 @@ def test_initial_state_carries_neighbors_from_config(world_config: WorldConfig) 
 
 
 def test_standing_intention_expires_at_horizon() -> None:
-    standing = StandingIntention(text="穿过大厅上楼。", born=Minutes(0), horizon=Minutes(20))
+    standing = StandingIntention(
+        text="穿过大厅上楼。",
+        targets=[],
+        born=Minutes(0),
+        horizon=Minutes(20),
+        from_player=False,
+    )
     assert not standing.expired_at(Minutes(19))
     assert standing.expired_at(Minutes(20))  # 到期即触发重想
     restored = StandingIntention.model_validate_json(standing.model_dump_json())

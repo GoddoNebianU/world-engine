@@ -142,12 +142,23 @@ def test_decision_user_prompt_carries_recent_events(
     recent = [
         WorldEvent(
             start=Minutes(0),
+            end=None,
             step=1,
             kind="action",
             owner_name="乙",
             intention="乙想续茶。",
             result="乙给自己续了一杯茶。",
+            prose=None,
+            effects=[],
+            lines=[],
+            speakers=[],
             location_id="room",
+            influenced_names=[],
+            visibility="public",
+            propagation="normal",
+            goal_node=None,
+            present_names=["甲", "乙"],
+            nearby_names=[],
         )
     ]
 

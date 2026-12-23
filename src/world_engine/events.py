@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from world_engine.schemas import (  # pydantic needs this at runtime for field building
     GOAL_STATUS_LABELS,
@@ -41,24 +41,23 @@ class WorldEvent(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
     start: Minutes
-    end: Minutes | None = None
+    end: Minutes | None
     step: int
     kind: EventKind
     owner_name: str | None
     intention: str
     result: str
-    prose: str | None = None
-    effects: list[StateChange] = Field(default_factory=list)
-    lines: list[Speech] = Field(default_factory=list)
-    speakers: list[str] = Field(default_factory=list)
+    prose: str | None
+    effects: list[StateChange]
+    lines: list[Speech]
+    speakers: list[str]
     location_id: str
-    influenced_names: list[str] = Field(default_factory=list)
-    visibility: Visibility = "public"
-    propagation: Propagation = "normal"  # 传播范围：loud 表示动静很大，相邻地点也能听见
-    goal_node: str | None = None  # 仅用于 kind="goal"：记录 main 或子目标 ID
-    # 事件发生当时冻结的观众：None 代表旧存档事件，走地点兼容逻辑；空列表代表当时确实无人。
-    present_names: list[str] | None = None
-    nearby_names: list[str] | None = None
+    influenced_names: list[str]
+    visibility: Visibility
+    propagation: Propagation
+    goal_node: str | None  # 仅用于 kind="goal"：记录 main 或子目标 ID
+    present_names: list[str]
+    nearby_names: list[str]
 
     @model_validator(mode="after")
     def _check_interval(self) -> WorldEvent:
@@ -75,21 +74,28 @@ def environment_event(  # noqa: PLR0913 — 环境事件工厂函数，按字段
     text: str,
     location_id: str,
     influenced_names: list[str],
-    propagation: Propagation = "normal",
-    present_names: list[str] | None = None,
-    nearby_names: list[str] | None = None,
+    propagation: Propagation,
+    present_names: list[str],
+    nearby_names: list[str],
 ) -> WorldEvent:
     """构造一条世界环境事件（用于到期定时器与条件触发器）。"""
     return WorldEvent(
         start=start,
+        end=None,
         step=step,
         kind="environment",
         owner_name=None,
         intention=text,
         result=text,
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id=location_id,
         influenced_names=influenced_names,
+        visibility="public",
         propagation=propagation,
+        goal_node=None,
         present_names=present_names,
         nearby_names=nearby_names,
     )
@@ -101,14 +107,23 @@ def goal_milestone_event(
     """构造一条仅角色本人可见的目标里程碑事件。"""
     return WorldEvent(
         start=t,
+        end=None,
         step=step,
         kind="goal",
         owner_name=character.name,
         intention=summary,
         result=summary,
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id=character.location_id,
-        goal_node=node,
+        influenced_names=[],
         visibility="private",
+        propagation="normal",
+        goal_node=node,
+        present_names=[character.name],
+        nearby_names=[],
     )
 
 
@@ -120,15 +135,23 @@ def retire_milestone_event(
     summary = f"{character.name} 退场：主线「{character.goal_tree.main.text}」{label}，随退场归档"
     return WorldEvent(
         start=t,
+        end=None,
         step=step,
         kind="goal",
         owner_name=character.name,
         intention=summary,
         result=summary,
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id=character.location_id,
-        goal_node="main",
-        visibility="private",
         influenced_names=sorted(witnesses),
+        visibility="private",
+        propagation="normal",
+        goal_node="main",
+        present_names=sorted({character.name, *witnesses}),
+        nearby_names=[],
     )
 
 
@@ -164,25 +187,22 @@ class EventLog:
         self,
         scene_id: str,
         neighbors: frozenset[str],
-        present_names: Sequence[str] | None = None,
+        present_names: Sequence[str],
     ) -> list[WorldEvent]:
         """取上次本场叙事、到达等动作以及其后可听见的环境事件。
 
-        传入 ``present_names`` 时，带冻结观众名单的新事件只在本场当前全体角色
-        当时都能感知时才进入历史，避免新来者回看旧对话。
+        冻结观众名单必须覆盖本场当前全体角色，避免新来者回看旧对话。
         """
         history: list[WorldEvent] = []
-        audience = frozenset(present_names) if present_names is not None else None
+        audience = frozenset(present_names)
         for event in reversed(self._events):
             if event.visibility != "public":
                 continue
-            explicit = event.present_names is not None or event.nearby_names is not None
-            if explicit and audience is not None:
-                seen = set(event.present_names or [])
-                if event.propagation == "loud":
-                    seen.update(event.nearby_names or [])
-                if not audience or not audience <= seen:
-                    continue
+            seen = set(event.present_names)
+            if event.propagation == "loud":
+                seen.update(event.nearby_names)
+            if not audience or not audience <= seen:
+                continue
             local = event.location_id == scene_id
             if local and event.kind == "narrative":
                 history.append(event)
@@ -196,22 +216,9 @@ class EventLog:
                 history.append(event)
         return history[::-1]
 
-    def perceive(
-        self,
-        viewer_name: str,
-        viewer_location_id: str,
-        limit: int = 30,
-        *,
-        viewer_neighbors: frozenset[str] = frozenset(),
-    ) -> list[WorldEvent]:
-        """筛选指定角色能够感知到的最近事件（包括本人参与、同场景公开或相邻地点传来的大动静）。"""
-        visible = [
-            event
-            for event in self._events
-            if event_visible_to(
-                event, viewer_name, viewer_location_id, viewer_neighbors=viewer_neighbors
-            )
-        ]
+    def perceive(self, viewer_name: str, limit: int = 30) -> list[WorldEvent]:
+        """筛选指定角色能够感知到的最近事件：本人参与或事件冻结名单内。"""
+        visible = [event for event in self._events if event_visible_to(event, viewer_name)]
         return visible[-limit:]
 
     def unflushed(self) -> list[WorldEvent]:
@@ -243,30 +250,17 @@ class EventLog:
         return cls(events)
 
 
-def event_visible_to(
-    event: WorldEvent,
-    viewer_name: str,
-    viewer_location_id: str,
-    *,
-    viewer_neighbors: frozenset[str] = frozenset(),
-) -> bool:
+def event_visible_to(event: WorldEvent, viewer_name: str) -> bool:
     """判断指定角色是否能够感知到该事件。
 
-    事件发起人与被点名的受影响角色始终可见；私密事件对其他所有人不可见。
-    新事件在发生时冻结了直接在场与邻场听众名单，只有名单内的人可见；
-    旧存档事件缺少名单字段时才按当前地点与邻接 ``loud`` 兼容判断。
+    事件发起人与被点名的受影响角色始终可见；私密事件对其他所有人不可见；
+    公开事件只对发生时冻结在直接在场或邻场名单内的人可见。
     """
     if viewer_name == event.owner_name or viewer_name in event.influenced_names:
         return True
     if event.visibility == "private":
         return False
-    if event.present_names is not None or event.nearby_names is not None:
-        if event.present_names is not None and viewer_name in event.present_names:
-            return True
-        return event.nearby_names is not None and viewer_name in event.nearby_names
-    if event.location_id == viewer_location_id:
-        return True
-    return event.propagation == "loud" and event.location_id in viewer_neighbors
+    return viewer_name in event.present_names or viewer_name in event.nearby_names
 
 
 def render_events(  # noqa: PLR0913 — 事件渲染需要保留各可选展示参数
@@ -300,9 +294,8 @@ def render_events(  # noqa: PLR0913 — 事件渲染需要保留各可选展示�
         head = f"[回合{event.step}｜{place}] {owner}"
         heard_from_afar = (
             viewer_name is not None
-            and event.nearby_names is not None
             and viewer_name in event.nearby_names
-            and (event.present_names is None or viewer_name not in event.present_names)
+            and viewer_name not in event.present_names
         )
         loud = event.kind != "speech" and (event.location_id in loud_from or heard_from_afar)
         if event.kind == "speech":

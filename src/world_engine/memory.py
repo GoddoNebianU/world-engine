@@ -20,14 +20,9 @@ if TYPE_CHECKING:
 def remember(state: WorldState, event: WorldEvent, number: int) -> None:
     """逐人投影已提交事件，来源是当前存档中从一开始的事件行号。"""
     for character in state.characters.values():
-        if not event_visible_to(
-            event,
-            character.name,
-            character.location_id,
-            viewer_neighbors=frozenset(state.locations[character.location_id].neighbors),
-        ):
+        if not event_visible_to(event, character.name):
             continue
-        if character.name in (event.nearby_names or []):
+        if character.name in event.nearby_names:
             text = "（隔处传来）" + event.result[:80]
         elif event.kind == "speech" and event.visibility == "private":
             text = (
@@ -46,7 +41,7 @@ def append_notes(character: CharacterState, notes: Sequence[str], t: Minutes) ->
         stripped = note.strip()
         if not stripped:
             continue
-        character.memories.append(MemoryEntry(t=t, text=stripped))
+        character.memories.append(MemoryEntry(t=t, text=stripped, source_ids=()))
         added += 1
     return added
 

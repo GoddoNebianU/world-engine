@@ -18,6 +18,7 @@ from world_engine.prompts import (
     render_goal_tree,
 )
 from world_engine.schemas import (
+    DepartSubject,
     GoalTree,
     MainGoal,
     PendingResolution,
@@ -27,6 +28,8 @@ from world_engine.schemas import (
     Worldview,
 )
 from world_engine.state import MemoryEntry, Minutes, StandingIntention, initial_state
+
+_CHECK = DepartSubject(subject="甲")
 
 if TYPE_CHECKING:
     from world_engine.config import WorldConfig
@@ -44,7 +47,11 @@ def test_deliberation_shows_standing_plan(world_config: WorldConfig) -> None:
     plain = _text(deliberation_messages(state, context))
     assert "### 当前打算" not in plain  # 无存续打算不渲染该块
     character.standing = StandingIntention(
-        text="穿过大厅上楼。", targets=["乙"], born=Minutes(0), horizon=Minutes(20)
+        text="穿过大厅上楼。",
+        targets=["乙"],
+        born=Minutes(0),
+        horizon=Minutes(20),
+        from_player=False,
     )
     planned = _text(deliberation_messages(state, context))
     assert "### 当前打算（存续中）" in planned
@@ -91,8 +98,8 @@ def test_goal_tree_rendering_marks_ready_and_blocked(world_config: WorldConfig) 
     character.goal_tree = GoalTree(
         main=MainGoal(text="目标甲"),
         subs=[
-            SubGoal(id="子甲", text="甲的子目标。", note="进行中"),
-            SubGoal(id="后手", text="后续步骤。", requires=["子甲"]),
+            SubGoal(id="子甲", text="甲的子目标。", check=_CHECK, note="进行中"),
+            SubGoal(id="后手", text="后续步骤。", check=_CHECK, requires=["子甲"]),
         ],
     )
     rendered = render_goal_tree(character)
@@ -238,10 +245,18 @@ def test_director_prompt_carries_intent_alignment_and_story_brief(
     state = initial_state(world_config)
     state.story = StoryBrief(arc="两件事在同一张桌上同时发生。", casting={"甲": "先试探再表态。"})
     state.characters["甲"].standing = StandingIntention(
-        text="甲试探乙。", born=Minutes(0), horizon=Minutes(20)
+        text="甲试探乙。",
+        targets=[],
+        born=Minutes(0),
+        horizon=Minutes(20),
+        from_player=False,
     )
     state.characters["乙"].standing = StandingIntention(
-        text="乙按玩家说的做。", born=Minutes(0), horizon=Minutes(20), from_player=True
+        text="乙按玩家说的做。",
+        targets=[],
+        born=Minutes(0),
+        horizon=Minutes(20),
+        from_player=True,
     )
     text = _text(director_messages(state, [], act_above=70))
     assert "### 当前意图（对照目标树判断是否朝目标推进）" in text
@@ -323,13 +338,23 @@ def test_recent_beat_replays_in_full_older_events_clipped(world_config: WorldCon
     long_result = "甲把手伸过桌面按住乙的手背，指节压着不松。" * 6
     recent = WorldEvent(
         start=Minutes(50),
+        end=None,
         step=5,
         kind="action",
         owner_name="甲",
         intention="按住",
         result=long_result,
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id="room",
         influenced_names=["乙"],
+        visibility="public",
+        propagation="normal",
+        goal_node=None,
+        present_names=["甲", "乙"],
+        nearby_names=[],
     )
     older = recent.model_copy(update={"start": Minutes(10), "step": 3})
     character = state.characters["甲"]
@@ -358,13 +383,23 @@ def _loud_boom(location: str = "hall") -> WorldEvent:
     """构造一条发生在邻接场景的 loud 环境事件，供感知路由测试使用。"""
     return WorldEvent(
         start=Minutes(0),
+        end=None,
         step=1,
         kind="environment",
         owner_name=None,
         intention="一声巨响",
         result="玻璃碎了一地。",
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id=location,
+        influenced_names=[],
+        visibility="public",
         propagation="loud",
+        goal_node=None,
+        present_names=[],
+        nearby_names=["甲"],
     )
 
 
@@ -386,6 +421,7 @@ def test_item_privacy_observer_cannot_see_private_attrs(world_config: WorldConfi
         name="宝箱",
         location_id="room",
         holder="乙",
+        container=None,
         attributes={"状态": "扣着", "私密/内容": "金币与珠宝", "私密/暗格": "龙骨印章"},
     )
     context = CharacterContext(character=state.characters["甲"], visible_events=[])
@@ -404,7 +440,9 @@ def test_background_survives_recent_window_without_leaking(world_config: WorldCo
     state = initial_state(world_config)
     person = state.characters["甲"]
     person.card = person.card.model_copy(update={"memories": ["我答应替她保密。"]})
-    person.memories = [MemoryEntry(t=Minutes(i), text=f"第{i}件事。") for i in range(16)]
+    person.memories = [
+        MemoryEntry(t=Minutes(i), text=f"第{i}件事。", source_ids=()) for i in range(16)
+    ]
     for who in ("甲", "乙"):
         prompt = _text(deliberation_messages(state, CharacterContext(state.characters[who], [])))
         assert ("我答应替她保密。" in prompt) == (who == "甲")
@@ -415,7 +453,7 @@ def test_global_director_notes_never_feed_actor(world_config: WorldConfig) -> No
     person = state.characters["甲"]
     person.goal_tree = GoalTree(
         main=MainGoal(text="等候。", note="乙在隔壁拆信。"),
-        subs=[SubGoal(id="查看", text="等信。", note="乙看过密函。")],
+        subs=[SubGoal(id="查看", text="等信。", check=_CHECK, note="乙看过密函。")],
     )
     private = _text(deliberation_messages(state, CharacterContext(person, [])))
     director = _text(director_messages(state, [], 70))

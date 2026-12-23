@@ -11,8 +11,20 @@ def _char() -> CharacterState:
     return CharacterState(
         card=CharacterCard(name="甲", persona="卡。"),
         goal_tree=GoalTree(main=MainGoal(text="目标。")),
+        goal_history=[],
         location_id="room",
+        next_free=Minutes(0),
+        attributes={},
+        memories=[],
+        standing=None,
+        waiting=None,
+        directive=None,
         retirable=True,
+        goal_invincible=False,
+        presence="present",
+        departed_at=None,
+        last_location_id=None,
+        depart_note=None,
     )
 
 

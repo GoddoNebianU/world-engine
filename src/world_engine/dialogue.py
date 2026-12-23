@@ -41,7 +41,7 @@ def fresh_lines(log: EventLog, present: Sequence[str], lines: Sequence[Speech]) 
     decisions: dict[tuple[str, str], dict[str, str]] = {}
     for event in log.recent(60):
         for prior in event.lines:
-            audience = event.present_names or []
+            audience = event.present_names
             heard.setdefault(_key(prior), set()).update(audience)
             if prior.topic and prior.act in {"commit", "refuse"}:
                 decisions.setdefault((prior.speaker, prior.topic), {}).update(

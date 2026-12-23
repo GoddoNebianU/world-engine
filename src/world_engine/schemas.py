@@ -4,7 +4,7 @@
 下游代码直接操作通过校验的强类型对象，无需重复验证。
 """
 
-from typing import Annotated, ClassVar, Final, Literal, cast
+from typing import Annotated, ClassVar, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -127,26 +127,6 @@ class Speech(_Frozen):
     act: SpeechAct = "other"
     topic: str = ""
 
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_listener(cls, data: object) -> object:
-        """把旧存档中的 listener 一次迁移为 addressee 与 visibility。"""
-        if not isinstance(data, dict):
-            return data
-        payload = cast("dict[str, object]", data)
-        if "listener" not in payload:
-            return payload
-        updated = dict(payload)
-        legacy = updated.pop("listener")
-        if legacy is not None:
-            if "addressee" not in updated:
-                updated["addressee"] = legacy
-            if "visibility" not in updated:
-                updated["visibility"] = "private"
-        elif "visibility" not in updated:
-            updated["visibility"] = "public"
-        return updated
-
 
 class SpeechCheck(_Frozen):
     """预先指定的发言人、听众、行为、议题与原话中的必要词组。"""
@@ -155,16 +135,8 @@ class SpeechCheck(_Frozen):
     speaker: str = Field(min_length=1)
     audience: str = Field(min_length=1)
     act: SpeechAct
-    topic: str = ""
+    topic: str = Field(pattern=r"\S")
     terms: list[Annotated[str, Field(pattern=r"\S")]] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _require_topic_or_terms(self) -> SpeechCheck:
-        """避免 speech 检查缺少议题与原话词组而退化成任意发言都完成。"""
-        if not self.topic.strip() and not self.terms:
-            msg = "speech 检查必须填写 topic 或 terms"
-            raise ValueError(msg)
-        return self
 
 
 type GoalCheck = Annotated[
@@ -173,17 +145,14 @@ type GoalCheck = Annotated[
 
 
 def valid_check(
-    check: GoalCheck | None, owner: str, names: set[str], locations: set[str], items: set[str]
+    check: GoalCheck, owner: str, names: set[str], locations: set[str], items: set[str]
 ) -> bool:
     """脚本和运行时生成的验收条件共用同一套对象引用规则。"""
-    if check is None:
-        return True
     if isinstance(check, SpeechCheck):
         return (
             check.speaker != check.audience
             and {check.speaker, check.audience} <= names
             and owner in {check.speaker, check.audience}
-            and bool(check.topic.strip())
         )
     if check.actor is not None and check.actor not in names:
         return False
@@ -219,7 +188,7 @@ class SubGoal(_Frozen):
 
     id: str = Field(min_length=1)
     text: str = Field(min_length=1)
-    check: GoalCheck | None = None
+    check: GoalCheck
     requires: list[str] = Field(default_factory=list)
     status: GoalStatus = "active"
     note: str = ""

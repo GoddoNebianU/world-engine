@@ -125,5 +125,6 @@ def settle_declaration(
         targets=[t for t in deliberation.targets if t in present],
         born=state.clock,
         horizon=Minutes(state.clock + deliberation.horizon_minutes),
+        from_player=False,
     )
     return IntentionEntry(character.name, deliberation.intention, speech=deliberation.speech)

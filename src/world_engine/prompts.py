@@ -94,11 +94,7 @@ def perceive_context(
         return CharacterContext(character=character, visible_events=())
     return CharacterContext(
         character=character,
-        visible_events=events.perceive(
-            character.name,
-            character.location_id,
-            viewer_neighbors=frozenset(state.locations[character.location_id].neighbors),
-        ),
+        visible_events=events.perceive(character.name),
     )
 
 
@@ -391,7 +387,7 @@ def render_goal_tree(character: CharacterState, *, include_notes: bool = True) -
             lines.append(f"├⋯ {sub.id}：{sub.text}（待「{waiting}」）")
         else:
             lines.append(f"├✦ {sub.id}：{sub.text}（{GOAL_STATUS_LABELS[sub.status]}）")
-        if sub.check and sub.status == "active":
+        if sub.status == "active":
             lines.append(f"  完成条件：{sub.check.model_dump_json(exclude_none=True)}")
     return "\n".join(lines)
 

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from world_engine.schemas import (
     DeliberationOutput,
+    DepartSubject,
     DirectorOutput,
     GoalProgress,
     GoalTree,
@@ -18,6 +19,8 @@ from world_engine.schemas import (
     UpdateGoal,
     WaitSpec,
 )
+
+_CHECK = DepartSubject(subject="甲")
 
 
 def test_director_output_keeps_corrections_and_ignores_probes() -> None:
@@ -58,12 +61,15 @@ def test_goal_tree_rejects_duplicate_and_dangling_subgoals() -> None:
     with pytest.raises(ValidationError):
         _ = GoalTree(
             main=MainGoal(text="主线"),
-            subs=[SubGoal(id="a", text="一"), SubGoal(id="a", text="二")],
+            subs=[
+                SubGoal(id="a", text="一", check=_CHECK),
+                SubGoal(id="a", text="二", check=_CHECK),
+            ],
         )
     with pytest.raises(ValidationError):
         _ = GoalTree(
             main=MainGoal(text="主线"),
-            subs=[SubGoal(id="a", text="一", requires=["ghost"])],
+            subs=[SubGoal(id="a", text="一", check=_CHECK, requires=["ghost"])],
         )
 
 
@@ -71,15 +77,20 @@ def test_goal_tree_ready_follows_dependencies() -> None:
     tree = GoalTree(
         main=MainGoal(text="主线"),
         subs=[
-            SubGoal(id="a", text="并行分支"),
-            SubGoal(id="b", text="串行分支", requires=["a"]),
-            SubGoal(id="c", text="另一并行分支"),
+            SubGoal(id="a", text="并行分支", check=_CHECK),
+            SubGoal(id="b", text="串行分支", check=_CHECK, requires=["a"]),
+            SubGoal(id="c", text="另一并行分支", check=_CHECK),
         ],
     )
     assert [sub.id for sub in tree.ready()] == ["a", "c"]
     assert [sub.id for sub in tree.blocked()] == ["b"]
     done = tree.model_copy(
-        update={"subs": [SubGoal(id="a", text="并行分支", status="completed"), *tree.subs[1:]]}
+        update={
+            "subs": [
+                SubGoal(id="a", text="并行分支", check=_CHECK, status="completed"),
+                *tree.subs[1:],
+            ]
+        }
     )
     assert [sub.id for sub in done.ready()] == ["b", "c"]
 
@@ -124,30 +135,19 @@ def test_deliberation_output_rejects_unknown_wait_kind() -> None:
         )
 
 
-def test_speech_check_requires_topic_or_terms_and_loads_legacy_terms() -> None:
+def test_speech_check_requires_non_empty_topic() -> None:
     with pytest.raises(ValidationError):
-        _ = SpeechCheck(speaker="甲", audience="乙", act="state")
+        _ = SpeechCheck(speaker="甲", audience="乙", act="state", topic="")
+    with pytest.raises(ValidationError):
+        _ = SpeechCheck(speaker="甲", audience="乙", act="state", topic="   ")
     assert (
         SpeechCheck(speaker="甲", audience="乙", act="state", topic="钥匙在哪", terms=[]).topic
         == "钥匙在哪"
     )
-    legacy = SpeechCheck.model_validate_json(
-        '{"kind":"speech","speaker":"甲","audience":"乙","act":"ask","terms":["钥匙"]}'
-    )
-    assert legacy.topic == ""
-    assert legacy.terms == ["钥匙"]
 
 
-def test_speech_legacy_listener_maps_to_addressee_and_visibility() -> None:
-    private = Speech.model_validate_json(
-        '{"speaker":"甲","listener":"乙","text":"私下说。","act":"state"}'
-    )
-    assert private.addressee == "乙"
-    assert private.visibility == "private"
-    assert '"listener"' not in private.model_dump_json()
-    public = Speech.model_validate_json(
-        '{"speaker":"甲","listener":null,"text":"公开说。","act":"state"}'
-    )
-    assert public.addressee is None
-    assert public.visibility == "public"
-    assert '"listener"' not in public.model_dump_json()
+def test_speech_rejects_removed_listener_field() -> None:
+    with pytest.raises(ValidationError):
+        _ = Speech.model_validate_json(
+            '{"speaker":"甲","listener":"乙","text":"私下说。","act":"state"}'
+        )

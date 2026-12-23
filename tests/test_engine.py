@@ -359,8 +359,8 @@ def test_narrative_event_replays_outcome(world_config: WorldConfig, fake_llm: Fa
     assert "做点什么" not in rendered
     assert event.result in rendered
     # 感知缺省公开：同地点者可见，他处者不可见。
-    assert event_visible_to(event, "甲", "room")
-    assert not event_visible_to(event, "丙", "hall")
+    assert event_visible_to(event, "甲")
+    assert not event_visible_to(event, "丙")
 
 
 # ---------------------------------------------------------------------------
@@ -526,17 +526,29 @@ def _adjacent_world(world_config: WorldConfig) -> WorldConfig:
     )
 
 
-def _hall_boom(step: int) -> WorldEvent:
+def _hall_boom(
+    step: int, *, present: list[str] | None = None, nearby: list[str] | None = None
+) -> WorldEvent:
     """构造一条发生在大厅的 loud 环境事件，供邻接感知测试使用。"""
     return WorldEvent(
         start=Minutes(step * 10),
+        end=None,
         step=step,
         kind="environment",
         owner_name=None,
         intention="一声巨响",
         result="玻璃碎了一地。",
+        prose=None,
+        effects=[],
+        lines=[],
+        speakers=[],
         location_id="hall",
+        influenced_names=[],
+        visibility="public",
         propagation="loud",
+        goal_node=None,
+        present_names=present or [],
+        nearby_names=nearby or [],
     )
 
 
@@ -544,7 +556,7 @@ def test_adjacent_loud_event_reaches_deliberation(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
     engine = Engine(_adjacent_world(world_config), fake_llm)
-    engine.events().append(_hall_boom(0))
+    engine.events().append(_hall_boom(0, nearby=["甲", "乙"]))
     _enqueue_beat(
         fake_llm,
         BeatScript(
@@ -564,7 +576,7 @@ def test_loud_without_adjacency_never_crosses_scenes(
 ) -> None:
     three = _three_world(world_config)  # 无邻接声明
     engine = Engine(three, fake_llm)
-    engine.events().append(_hall_boom(0))
+    engine.events().append(_hall_boom(0, present=["丙"]))
     fake_llm.enqueue(_deliberation("丙去大厅巡视。"))
     fake_llm.enqueue(_deliberation("乙在房间做事。"))
     fake_llm.enqueue(_deliberation("甲在房间看书。"))
@@ -765,7 +777,14 @@ def test_subgoal_settlement_unblocks_next_subgoal(
                     speaker="甲", audience="乙", act="commit", topic="问卷", terms=["同意"]
                 ),
             ),
-            SubGoal(id="后手", text="后续步骤。", requires=["子甲"]),
+            SubGoal(
+                id="后手",
+                text="后续步骤。",
+                check=SpeechCheck(
+                    speaker="甲", audience="乙", act="commit", topic="问卷", terms=["同意"]
+                ),
+                requires=["子甲"],
+            ),
         ],
     )
     chained = world_config.model_copy(
@@ -1218,7 +1237,11 @@ def _suspended_standby(engine: Engine, name: str) -> None:
     )
     clock = engine.state().clock
     engine.state().characters[name].standing = StandingIntention(
-        text=f"{name}继续手头的事。", born=clock, horizon=Minutes(clock + 30)
+        text=f"{name}继续手头的事。",
+        targets=[],
+        born=clock,
+        horizon=Minutes(clock + 30),
+        from_player=False,
     )
 
 
@@ -1835,20 +1858,6 @@ def test_persisted_step_tracks_disk_not_memory(
     )
 
 
-def test_resume_recovers_save_without_event_stream(
-    world_config: WorldConfig, fake_llm: FakeLLM, tmp_path: Path
-) -> None:
-    store = _make_store(tmp_path)
-    engine = Engine(world_config, fake_llm, store)
-    store.persist_state(engine.state())
-    _ = (tmp_path / "run1" / "events.jsonl").unlink()
-
-    resumed = Engine.resume(world_config, fake_llm, RunStore.open(tmp_path, "run1"))
-
-    assert resumed.persisted_step == 0
-    assert len(resumed.events()) == 0
-
-
 def test_director_tension_is_recorded_and_persists(
     world_config: WorldConfig, fake_llm: FakeLLM, tmp_path: Path
 ) -> None:
@@ -2297,7 +2306,7 @@ def test_wait_deadline_wakes_waiter_at_beat_start(
 ) -> None:
     engine = Engine(world_config, fake_llm)
     state = engine.state()
-    _suspend(state, "甲", WaitingState(kind="any", until=Minutes(10)))
+    _suspend(state, "甲", WaitingState(kind="any", location=None, subject=None, until=Minutes(10)))
     state.characters["乙"].next_free = Minutes(10)
     _enqueue_beat(
         fake_llm,
@@ -2322,7 +2331,11 @@ def test_waiter_kind_any_wakes_on_narrative_event(
 ) -> None:
     engine = Engine(world_config, fake_llm)
     state = engine.state()
-    _suspend(state, "甲", WaitingState(kind="any", location="room", until=Minutes(240)))
+    _suspend(
+        state,
+        "甲",
+        WaitingState(kind="any", location="room", subject=None, until=Minutes(240)),
+    )
     # 乙独自行动；甲挂起不宣言，拍尾的 narrative 事件命中 any 等待即唤醒。
     _enqueue_beat(
         fake_llm,
@@ -2340,7 +2353,7 @@ def test_lone_waiter_deadline_advances_clock_without_ready_actors(
 ) -> None:
     engine = Engine(world_config, fake_llm)
     state = engine.state()
-    _suspend(state, "甲", WaitingState(kind="any", until=Minutes(10)))
+    _suspend(state, "甲", WaitingState(kind="any", location=None, subject=None, until=Minutes(10)))
     state.characters["乙"].next_free = Minutes(30)  # 等待死线是全局最早边界
     _enqueue_beat(
         fake_llm,
@@ -2428,7 +2441,11 @@ def test_suspended_waiter_gets_no_deliberation_calls(
 ) -> None:
     engine = Engine(world_config, fake_llm)
     state = engine.state()
-    _suspend(state, "甲", WaitingState(kind="environment", until=Minutes(240)))
+    _suspend(
+        state,
+        "甲",
+        WaitingState(kind="environment", location=None, subject=None, until=Minutes(240)),
+    )
     _enqueue_beat(
         fake_llm,
         BeatScript(
@@ -2478,7 +2495,11 @@ def test_woken_waiter_deliberates_without_wait_and_clears_waiting(
 ) -> None:
     engine = Engine(world_config, fake_llm)
     state = engine.state()
-    _suspend(state, "甲", WaitingState(kind="environment", until=Minutes(1)))
+    _suspend(
+        state,
+        "甲",
+        WaitingState(kind="environment", location=None, subject=None, until=Minutes(1)),
+    )
     state.characters["乙"].next_free = Minutes(1)
     _enqueue_beat(
         fake_llm,
@@ -2630,7 +2651,7 @@ def test_public_named_dialogue_enters_public_record_and_all_witnesses(
     assert line.text in (narrative.prose or "")
     assert not [event for event in events if event.kind == "speech"]
     for name in ("甲", "乙", "丙"):
-        assert event_visible_to(narrative, name, "room")
+        assert event_visible_to(narrative, name)
         assert any(line.text in memory.text for memory in engine.state().characters[name].memories)
     assert line.text in _prompt_texts(fake_llm, SimulateOutput)[0]
     assert line.text in _prompt_texts(fake_llm, DirectorOutput)[0]
@@ -2669,9 +2690,9 @@ def test_private_whisper_stays_private_from_public_record_and_director(
     assert whisper.visibility == "private"
     assert whisper.lines == [line]
     assert whisper.present_names == ["甲", "乙"]
-    assert event_visible_to(whisper, "甲", "room")
-    assert event_visible_to(whisper, "乙", "room")
-    assert not event_visible_to(whisper, "丙", "room")
+    assert event_visible_to(whisper, "甲")
+    assert event_visible_to(whisper, "乙")
+    assert not event_visible_to(whisper, "丙")
     assert any(line.text in memory.text for memory in engine.state().characters["甲"].memories)
     assert any(line.text in memory.text for memory in engine.state().characters["乙"].memories)
     assert not any(line.text in memory.text for memory in engine.state().characters["丙"].memories)
