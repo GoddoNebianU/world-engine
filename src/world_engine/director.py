@@ -202,16 +202,22 @@ def _matches_check(state: WorldState, check: GoalCheck, effect: StateChange) -> 
 
 
 def _fulfilled(state: WorldState, check: GoalCheck, event: WorldEvent) -> bool:
-    """私语只允许参与者核验，同一条原话须同时满足全部条件。"""
+    """私语只允许参与者核验，同一条原话须同时满足议题、行为与原话词组条件。"""
     if not isinstance(check, SpeechCheck):
         return event.visibility == "public" and any(
             _matches_check(state, check, e) for e in event.effects
         )
-    return check.audience in (event.present_names or []) and any(
+    if check.audience not in (event.present_names or []):
+        return False
+    return any(
         line.speaker == check.speaker
         and line.act == check.act
-        and (line.listener is None or line.listener == check.audience)
+        and (not check.topic or line.topic == check.topic)
         and all(term in line.text for term in check.terms)
+        and (
+            event.visibility == "public"
+            or (line.visibility == "private" and line.addressee == check.audience)
+        )
         for line in event.lines
     )
 

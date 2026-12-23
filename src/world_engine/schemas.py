@@ -4,7 +4,7 @@
 下游代码直接操作通过校验的强类型对象，无需重复验证。
 """
 
-from typing import Annotated, ClassVar, Final, Literal
+from typing import Annotated, ClassVar, Final, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -118,23 +118,53 @@ type SpeechAct = Literal["ask", "request", "commit", "refuse", "state", "other"]
 
 
 class Speech(_Frozen):
-    """原话和对话行为。listener 只用于私语。"""
+    """原话和对话行为。addressee 是对话对象，visibility 决定是否只有双方能听见。"""
 
     speaker: str = Field(pattern=r"\S")
-    listener: str | None = None
+    addressee: str | None = None
+    visibility: Visibility = "public"
     text: str = Field(pattern=r"\S")
     act: SpeechAct = "other"
     topic: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_listener(cls, data: object) -> object:
+        """把旧存档中的 listener 一次迁移为 addressee 与 visibility。"""
+        if not isinstance(data, dict):
+            return data
+        payload = cast("dict[str, object]", data)
+        if "listener" not in payload:
+            return payload
+        updated = dict(payload)
+        legacy = updated.pop("listener")
+        if legacy is not None:
+            if "addressee" not in updated:
+                updated["addressee"] = legacy
+            if "visibility" not in updated:
+                updated["visibility"] = "private"
+        elif "visibility" not in updated:
+            updated["visibility"] = "public"
+        return updated
+
 
 class SpeechCheck(_Frozen):
-    """预先指定的发言人、听众、行为和原话中的必要词组。"""
+    """预先指定的发言人、听众、行为、议题与原话中的必要词组。"""
 
     kind: Literal["speech"] = "speech"
     speaker: str = Field(min_length=1)
     audience: str = Field(min_length=1)
     act: SpeechAct
-    terms: list[Annotated[str, Field(pattern=r"\S")]] = Field(min_length=1)
+    topic: str = ""
+    terms: list[Annotated[str, Field(pattern=r"\S")]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_topic_or_terms(self) -> SpeechCheck:
+        """避免 speech 检查缺少议题与原话词组而退化成任意发言都完成。"""
+        if not self.topic.strip() and not self.terms:
+            msg = "speech 检查必须填写 topic 或 terms"
+            raise ValueError(msg)
+        return self
 
 
 type GoalCheck = Annotated[
@@ -153,6 +183,7 @@ def valid_check(
             check.speaker != check.audience
             and {check.speaker, check.audience} <= names
             and owner in {check.speaker, check.audience}
+            and bool(check.topic.strip())
         )
     if check.actor is not None and check.actor not in names:
         return False

@@ -60,6 +60,10 @@
         "library",
         "gryffindor"
       ],
+      "exits": [
+        "library",
+        "gryffindor"
+      ],
       "attributes": {}
     },
     {
@@ -70,6 +74,9 @@
       "neighbors": [
         "hall"
       ],
+      "exits": [
+        "hall"
+      ],
       "attributes": {}
     },
     {
@@ -78,6 +85,9 @@
       "room": "格兰芬多公共休息室",
       "description": "通往大厅的洞口敞着。炉边矮桌上有几粒干胶和一截刚断的装订线。墙上贴着图书馆的赔偿价目表。",
       "neighbors": [
+        "hall"
+      ],
+      "exits": [
         "hall"
       ],
       "attributes": {}
@@ -160,6 +170,7 @@
               "speaker": "赫敏",
               "audience": "邓布利多",
               "act": "state",
+              "topic": "十七号核查结果",
               "terms": [
                 "十七号"
               ]
@@ -195,6 +206,7 @@
               "speaker": "哈利波特",
               "audience": "赫敏",
               "act": "state",
+              "topic": "损坏书刊经过",
               "terms": [
                 "书"
               ]
@@ -217,6 +229,7 @@
               "speaker": "哈利波特",
               "audience": "赫敏",
               "act": "commit",
+              "topic": "赔偿",
               "terms": [
                 "赔"
               ]
@@ -252,6 +265,7 @@
               "speaker": "罗恩",
               "audience": "邓布利多",
               "act": "state",
+              "topic": "摔坏书刊经过",
               "terms": [
                 "摔"
               ]
@@ -274,6 +288,7 @@
               "speaker": "罗恩",
               "audience": "邓布利多",
               "act": "request",
+              "topic": "劳动抵偿",
               "terms": [
                 "劳动"
               ]

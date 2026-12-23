@@ -217,8 +217,10 @@ class LocationState(BaseModel):
     name: str
     description: str
     attributes: dict[str, str] = Field(default_factory=dict)
-    # 单向邻接关系：若 A.neighbors 包含 B，代表 B 处的大动静（loud 事件）能传到 A 处。
+    # 单向听觉邻接：若 A.neighbors 包含 B，代表 B 处的大动静（loud 事件）能传到 A 处。
     neighbors: list[str] = Field(default_factory=list)
+    # 行走出口：若 A.exits 包含 B，代表角色可以从 A 直接移动到 B。
+    exits: list[str] = Field(default_factory=list)
 
     @classmethod
     def from_card(cls, card: LocationCard) -> LocationState:
@@ -406,16 +408,37 @@ class WorldState(BaseModel):
             return Rejected(f"move {subject} to {to_location}", f"未知地点：{to_location}")
         character = self.resolve_character(subject)
         if character is not None:
-            if holder is not None or container is not None:
-                return Rejected(f"move {subject}", "角色不能被持有，holder 仅适用于物品")
-            if not character.is_present:
-                return Rejected(f"move {subject}", "角色已离场，不能移动")
-            character.location_id = location.id
-            for item in self.items.values():
-                if item.holder == character.name:
-                    item.location_id = location.id
-            return Applied(f"{subject} -> {location.id}")
+            return self._move_character(character, location, holder, container)
         return self._move_item(subject, location, holder, container)
+
+    def _move_character(
+        self,
+        character: CharacterState,
+        location: LocationState,
+        holder: str | None,
+        container: str | None,
+    ) -> ChangeOutcome:
+        """按出口连通关系移动角色，拒绝时不得改动角色或随身物品位置。"""
+        subject = character.name
+        if holder is not None or container is not None:
+            return Rejected(f"move {subject}", "角色不能被持有，holder 仅适用于物品")
+        if not character.is_present:
+            return Rejected(f"move {subject}", "角色已离场，不能移动")
+        origin = self.locations.get(character.location_id)
+        if origin is None:
+            return Rejected(f"move {subject}", f"角色所在地点不存在：{character.location_id}")
+        if origin.id == location.id:
+            return Rejected(f"move {subject}", f"角色已在目标地点：{location.id}")
+        if location.id not in origin.exits:
+            return Rejected(
+                f"move {subject}",
+                f"地点不相邻：{origin.id} 无法直接到达 {location.id}",
+            )
+        character.location_id = location.id
+        for item in self.items.values():
+            if item.holder == character.name:
+                item.location_id = location.id
+        return Applied(f"{subject} -> {location.id}")
 
     def _move_item(
         self, subject: str, location: LocationState, holder: str | None, container: str | None
@@ -881,6 +904,7 @@ def initial_state(config: WorldConfig) -> WorldState:
                 description=spec.card.description,
                 attributes=dict(spec.card.attributes),
                 neighbors=list(spec.neighbors),
+                exits=list(spec.exits),
             )
             for spec in config.locations
         },

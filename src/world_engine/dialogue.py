@@ -26,13 +26,18 @@ def settled_text(events: Sequence[WorldEvent]) -> str:
     )
 
 
-def _key(line: Speech) -> tuple[str, str | None, str]:
-    return line.speaker, line.listener, re.sub(r"[\W_]+", "", line.text)
+def _key(line: Speech) -> tuple[str, str, str | None, str]:
+    return (
+        line.speaker,
+        line.visibility,
+        line.addressee,
+        re.sub(r"[\W_]+", "", line.text),
+    )
 
 
 def fresh_lines(log: EventLog, present: Sequence[str], lines: Sequence[Speech]) -> list[Speech]:
     """相同听众不重复听同一句话。新听众、不同私语对象或改变决定时保留。"""
-    heard: dict[tuple[str, str | None, str], set[str]] = {}
+    heard: dict[tuple[str, str, str | None, str], set[str]] = {}
     decisions: dict[tuple[str, str], dict[str, str]] = {}
     for event in log.recent(60):
         for prior in event.lines:
@@ -44,7 +49,11 @@ def fresh_lines(log: EventLog, present: Sequence[str], lines: Sequence[Speech]) 
                 )
     kept: list[Speech] = []
     for line in lines:
-        viewers = {line.speaker, line.listener} if line.listener else set(present)
+        viewers = (
+            {line.speaker, line.addressee}
+            if line.visibility == "private" and line.addressee is not None
+            else set(present)
+        )
         known = heard.setdefault(_key(line), set())
         if (
             line.topic

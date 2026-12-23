@@ -29,7 +29,7 @@ def remember(state: WorldState, event: WorldEvent, number: int) -> None:
             continue
         if character.name in (event.nearby_names or []):
             text = "（隔处传来）" + event.result[:80]
-        elif event.kind == "speech":
+        elif event.kind == "speech" and event.visibility == "private":
             text = (
                 f"{event.owner_name}对{'、'.join(event.influenced_names)}私下说：「{event.result}」"
             )

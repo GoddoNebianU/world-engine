@@ -57,6 +57,9 @@
       "neighbors": [
         "godswood"
       ],
+      "exits": [
+        "godswood"
+      ],
       "attributes": {}
     },
     {
@@ -65,6 +68,9 @@
       "room": "神木林",
       "description": "通往大厅的短石阶在心树右侧。树根间有一块平石，摊开巡逻记录时能用剑鞘压住被风卷起的纸角。大厅侧门透着灯光。",
       "neighbors": [
+        "hall"
+      ],
+      "exits": [
         "hall"
       ],
       "attributes": {}
@@ -151,6 +157,7 @@
               "speaker": "珊莎史塔克",
               "audience": "丹妮莉丝坦格利安",
               "act": "commit",
+              "topic": "粮食安置",
               "terms": [
                 "粮"
               ]
@@ -197,6 +204,7 @@
               "speaker": "琼恩雪诺",
               "audience": "珊莎史塔克",
               "act": "state",
+              "topic": "东渡口不能过重车",
               "terms": [
                 "东渡口"
               ]
@@ -209,6 +217,7 @@
               "speaker": "琼恩雪诺",
               "audience": "珊莎史塔克",
               "act": "request",
+              "topic": "先给磨坊口粮",
               "terms": [
                 "磨坊"
               ]

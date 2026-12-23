@@ -56,6 +56,7 @@
       "room": "街角咖啡馆包间",
       "description": "长桌两侧各有两把椅子。笔记本电脑接着桌心的小音箱，暂停画面投在白墙上。门已关好，隔音玻璃外看得见街道。",
       "neighbors": [],
+      "exits": [],
       "attributes": {}
     }
   ],
@@ -85,6 +86,7 @@
               "speaker": "甄嬛",
               "audience": "福尔摩斯",
               "act": "state",
+              "topic": "取款时间",
               "terms": [
                 "取"
               ]
@@ -97,6 +99,7 @@
               "speaker": "福尔摩斯",
               "audience": "锡兰",
               "act": "request",
+              "topic": "交款凭证",
               "terms": [
                 "交"
               ]
@@ -109,6 +112,7 @@
               "speaker": "锡兰",
               "audience": "福尔摩斯",
               "act": "commit",
+              "topic": "隐去姓名",
               "terms": [
                 "姓名"
               ]
@@ -145,6 +149,7 @@
               "speaker": "甄嬛",
               "audience": "锡兰",
               "act": "request",
+              "topic": "撤下预告",
               "terms": [
                 "预告"
               ]
@@ -157,6 +162,7 @@
               "speaker": "锡兰",
               "audience": "甄嬛",
               "act": "commit",
+              "topic": "隐去姓名",
               "terms": [
                 "姓名"
               ]
@@ -203,6 +209,7 @@
               "speaker": "李诗情",
               "audience": "锡兰",
               "act": "state",
+              "topic": "剪口错误",
               "terms": [
                 "剪"
               ]
@@ -215,6 +222,7 @@
               "speaker": "锡兰",
               "audience": "李诗情",
               "act": "commit",
+              "topic": "制作组负责",
               "terms": [
                 "制作组"
               ]

@@ -61,6 +61,11 @@
         "porch",
         "kitchen",
         "bedroom"
+      ],
+      "exits": [
+        "porch",
+        "kitchen",
+        "bedroom"
       ]
     },
     {
@@ -73,6 +78,9 @@
       },
       "neighbors": [
         "living_room"
+      ],
+      "exits": [
+        "living_room"
       ]
     },
     {
@@ -83,6 +91,9 @@
       "attributes": {},
       "neighbors": [
         "living_room"
+      ],
+      "exits": [
+        "living_room"
       ]
     },
     {
@@ -92,6 +103,9 @@
       "description": "靠窗的墙前留着一块放婴儿床的空地。双人床上只有一只枕头，衣柜门开着。",
       "attributes": {},
       "neighbors": [
+        "living_room"
+      ],
+      "exits": [
         "living_room"
       ]
     }
@@ -113,7 +127,7 @@
       ],
       "goal": {
         "main": {
-          "text": "让泰德离开，争取斯凯勒当面同意我今晚留在家里照顾孩子，同时别让汉克追问我搬出去的真正原因。",
+          "text": "把旅行袋放回主卧，亲眼看泰德离开，并听到斯凯勒当面答应我今晚留在家里照顾孩子。",
           "close_on_subgoals": true
         },
         "steps": [
@@ -141,6 +155,7 @@
               "speaker": "斯凯勒·怀特",
               "audience": "沃尔特·怀特",
               "act": "commit",
+              "topic": "今晚留家",
               "terms": [
                 "留",
                 "家"
@@ -169,7 +184,7 @@
       ],
       "goal": {
         "main": {
-          "text": "在孩子回来前让沃尔特明确知道分居仍然算数，和玛丽落实今晚的接送与住处，别让孩子卷进当面对质。",
+          "text": "在孩子回来前让沃尔特听清分居仍然算数，和玛丽落实今晚的接送与住处。",
           "close_on_subgoals": true
         },
         "steps": [
@@ -180,6 +195,7 @@
               "speaker": "斯凯勒·怀特",
               "audience": "沃尔特·怀特",
               "act": "state",
+              "topic": "分居仍然有效",
               "terms": [
                 "分居"
               ]
@@ -192,6 +208,7 @@
               "speaker": "斯凯勒·怀特",
               "audience": "玛丽·施拉德",
               "act": "commit",
+              "topic": "今晚接孩子",
               "terms": [
                 "接"
               ]
@@ -204,6 +221,7 @@
               "speaker": "玛丽·施拉德",
               "audience": "斯凯勒·怀特",
               "act": "commit",
+              "topic": "留客房",
               "terms": [
                 "客房"
               ]
@@ -229,7 +247,7 @@
       ],
       "goal": {
         "main": {
-          "text": "先问斯凯勒是否需要我留下说明情况。若她要我走，拿回车钥匙并请车主挪车；若沃尔特直接质问，就承认我自己做过的事。",
+          "text": "问斯凯勒需不需要我留下，再拿回装着车钥匙的外套、把挡路的车开走，最后驶离怀特家。",
           "close_on_subgoals": true
         },
         "steps": [
@@ -240,6 +258,7 @@
               "speaker": "泰德·贝内克",
               "audience": "斯凯勒·怀特",
               "act": "ask",
+              "topic": "是否需要我留下",
               "terms": [
                 "留"
               ]
@@ -292,7 +311,7 @@
       ],
       "goal": {
         "main": {
-          "text": "从夫妻俩各自嘴里弄清霍莉今晚睡哪儿，把小床安到约定的地方。要是两人说法对不上，先停手问清谁需要帮忙。",
+          "text": "从夫妻俩各自嘴里弄清小床原定放哪儿、霍莉今晚睡哪儿；两人说法对不上时，听他们说清需要什么帮助。",
           "close_on_subgoals": true
         },
         "steps": [
@@ -303,6 +322,7 @@
               "speaker": "沃尔特·怀特",
               "audience": "汉克·施拉德",
               "act": "state",
+              "topic": "小床原定位置",
               "terms": [
                 "床"
               ]
@@ -315,21 +335,19 @@
               "speaker": "斯凯勒·怀特",
               "audience": "汉克·施拉德",
               "act": "state",
-              "terms": [
-                "霍莉"
-              ]
+              "topic": "霍莉今晚住处",
+              "terms": []
             }
           },
           {
-            "text": "口径不一时先问需要什么帮助。",
+            "text": "两人说法对不上时，听斯凯勒说明需要什么帮助。",
             "check": {
               "kind": "speech",
-              "speaker": "汉克·施拉德",
-              "audience": "斯凯勒·怀特",
-              "act": "ask",
-              "terms": [
-                "帮"
-              ]
+              "speaker": "斯凯勒·怀特",
+              "audience": "汉克·施拉德",
+              "act": "state",
+              "topic": "需要的帮助",
+              "terms": []
             }
           }
         ]
@@ -353,7 +371,7 @@
       ],
       "goal": {
         "main": {
-          "text": "先拦住汉克搬床，争取单独问斯凯勒今晚想住哪儿、是否需要我代接孩子，按她亲口给的答复安排。",
+          "text": "请汉克先停手，当面听斯凯勒确认谁负责接孩子，并告诉姐姐我会给她留客房。",
           "close_on_subgoals": true
         },
         "steps": [
@@ -364,6 +382,7 @@
               "speaker": "玛丽·施拉德",
               "audience": "汉克·施拉德",
               "act": "request",
+              "topic": "请汉克先停手",
               "terms": [
                 "床"
               ]
@@ -376,6 +395,7 @@
               "speaker": "斯凯勒·怀特",
               "audience": "玛丽·施拉德",
               "act": "commit",
+              "topic": "谁负责接孩子",
               "terms": [
                 "接"
               ]
@@ -388,6 +408,7 @@
               "speaker": "玛丽·施拉德",
               "audience": "斯凯勒·怀特",
               "act": "commit",
+              "topic": "留客房",
               "terms": [
                 "客房"
               ]

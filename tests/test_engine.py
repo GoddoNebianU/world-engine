@@ -96,7 +96,10 @@ _DEFAULT_INTENTIONS = count(1)
 def _checks(texts: tuple[str, ...]) -> list[GoalStep]:
     """构造带问话验收条件的测试目标。"""
     return [
-        GoalStep(text=text, check=SpeechCheck(speaker="乙", audience="甲", act="ask", terms=[text]))
+        GoalStep(
+            text=text,
+            check=SpeechCheck(speaker="乙", audience="甲", act="ask", topic=text, terms=[text]),
+        )
         for text in texts
     ]
 
@@ -758,7 +761,9 @@ def test_subgoal_settlement_unblocks_next_subgoal(
             SubGoal(
                 id="子甲",
                 text="甲的子目标。",
-                check=SpeechCheck(speaker="甲", audience="乙", act="commit", terms=["同意"]),
+                check=SpeechCheck(
+                    speaker="甲", audience="乙", act="commit", topic="问卷", terms=["同意"]
+                ),
             ),
             SubGoal(id="后手", text="后续步骤。", requires=["子甲"]),
         ],
@@ -884,7 +889,9 @@ def test_auto_close_mints_mainline_milestone(world_config: WorldConfig, fake_llm
             SubGoal(
                 id="子甲",
                 text="甲的子目标。",
-                check=SpeechCheck(speaker="甲", audience="乙", act="commit", terms=["同意"]),
+                check=SpeechCheck(
+                    speaker="甲", audience="乙", act="commit", topic="问卷", terms=["同意"]
+                ),
             )
         ],
     )
@@ -2592,6 +2599,182 @@ def test_world_trigger_fires_on_matching_event(
     assert "无声" in remaining  # 未命中者保留
 
 
+def test_public_named_dialogue_enters_public_record_and_all_witnesses(
+    world_config: WorldConfig, fake_llm: FakeLLM
+) -> None:
+    engine = Engine(_crowd_world(world_config), fake_llm)
+    line = Speech(
+        speaker="甲",
+        addressee="乙",
+        visibility="public",
+        act="ask",
+        topic="床板处理",
+        text="乙，床板怎么处理？",
+    )
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=tuple(_deliberation() for _ in range(3)),
+            lines=(line,),
+            narrative=f"甲对乙说：「{line.text}」",
+            director=DirectorOutput(tension=20),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    events = list(engine.events())
+    narratives = [event for event in events if event.kind == "narrative"]
+    assert len(narratives) == 1
+    narrative = narratives[0]
+    assert narrative.lines == [line]
+    assert line.text in narrative.result
+    assert line.text in (narrative.prose or "")
+    assert not [event for event in events if event.kind == "speech"]
+    for name in ("甲", "乙", "丙"):
+        assert event_visible_to(narrative, name, "room")
+        assert any(line.text in memory.text for memory in engine.state().characters[name].memories)
+    assert line.text in _prompt_texts(fake_llm, SimulateOutput)[0]
+    assert line.text in _prompt_texts(fake_llm, DirectorOutput)[0]
+
+
+def test_private_whisper_stays_private_from_public_record_and_director(
+    world_config: WorldConfig, fake_llm: FakeLLM
+) -> None:
+    engine = Engine(_crowd_world(world_config), fake_llm)
+    line = Speech(
+        speaker="甲",
+        addressee="乙",
+        visibility="private",
+        act="state",
+        topic="秘密",
+        text="抽屉里有封信。",
+    )
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=tuple(_deliberation() for _ in range(3)),
+            lines=(line,),
+            narrative="两人低声交换了几句，丙没有听清。",
+            director=DirectorOutput(tension=20),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    events = list(engine.events())
+    narrative = next(event for event in events if event.kind == "narrative")
+    assert line.text not in narrative.result
+    assert line.text not in (narrative.prose or "")
+    assert narrative.lines == []
+    private = [event for event in events if event.kind == "speech"]
+    assert len(private) == 1
+    whisper = private[0]
+    assert whisper.visibility == "private"
+    assert whisper.lines == [line]
+    assert whisper.present_names == ["甲", "乙"]
+    assert event_visible_to(whisper, "甲", "room")
+    assert event_visible_to(whisper, "乙", "room")
+    assert not event_visible_to(whisper, "丙", "room")
+    assert any(line.text in memory.text for memory in engine.state().characters["甲"].memories)
+    assert any(line.text in memory.text for memory in engine.state().characters["乙"].memories)
+    assert not any(line.text in memory.text for memory in engine.state().characters["丙"].memories)
+    for schema in (SceneDecision, SimulateOutput, DirectorOutput):
+        for prompt in _prompt_texts(fake_llm, schema):
+            assert line.text not in prompt
+
+
+def test_beat_nine_public_exchange_and_departure_never_fake_completion(
+    world_config: WorldConfig, fake_llm: FakeLLM
+) -> None:
+    base = _crowd_world(world_config)
+    jia = base.characters[0]
+    tree = GoalTree(
+        main=MainGoal(text="问清床板怎么处理。", close_on_subgoals=True),
+        subs=[
+            SubGoal(
+                id="问清",
+                text="听乙说清床板怎么处理。",
+                check=SpeechCheck(
+                    speaker="乙",
+                    audience="甲",
+                    act="state",
+                    topic="床板处理",
+                    terms=[],
+                ),
+            )
+        ],
+    )
+    config = base.model_copy(
+        update={
+            "characters": [
+                CharacterSpec(
+                    card=jia.card,
+                    location_id=jia.location_id,
+                    goal_tree=tree,
+                    retirable=jia.retirable,
+                    goal_invincible=jia.goal_invincible,
+                ),
+                *base.characters[1:],
+            ]
+        }
+    )
+    engine = Engine(config, fake_llm)
+    ask_bed = Speech(
+        speaker="甲",
+        addressee="乙",
+        visibility="public",
+        act="ask",
+        topic="床板处理",
+        text="乙，床板怎么处理？",
+    )
+    ask_time = Speech(
+        speaker="丙",
+        addressee="乙",
+        visibility="public",
+        act="ask",
+        topic="到家时间",
+        text="你几点到家？",
+    )
+    answer_time = Speech(
+        speaker="乙",
+        addressee="丙",
+        visibility="public",
+        act="state",
+        topic="到家时间",
+        text="七点半到家。",
+    )
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=tuple(_deliberation() for _ in range(3)),
+            lines=(ask_bed, ask_time, answer_time),
+            changes=(DepartSubject(actor="乙", subject="乙"),),
+            narrative=(
+                f"甲问：「{ask_bed.text}」丙问：「{ask_time.text}」"
+                f"乙答：「{answer_time.text}」乙随后离场。"
+            ),
+            director=DirectorOutput(tension=30),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    events = list(engine.events())
+    narrative = next(event for event in events if event.kind == "narrative")
+    assert narrative.lines == [ask_bed, ask_time, answer_time]
+    for line in (ask_bed, ask_time, answer_time):
+        assert line.text in narrative.result
+        assert line.text in (narrative.prose or "")
+        assert line.text in _prompt_texts(fake_llm, SimulateOutput)[0]
+    assert not [event for event in events if event.kind == "speech"]
+    assert not engine.state().characters["乙"].is_present
+    assert any(isinstance(change, DepartSubject) for change in narrative.effects)
+    tree_now = engine.state().characters["甲"].goal_tree
+    assert tree_now.main.status == "active"
+    assert tree_now.subs[0].status == "active"
+    assert not any(
+        event.kind == "goal"
+        and event.owner_name == "甲"
+        and ("已达成" in event.result or "completed" in event.result)
+        for event in events
+    )
+
+
 def test_private_speech_and_rendering_never_enter_shared_history(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
@@ -2603,7 +2786,14 @@ def test_private_speech_and_rendering_never_enter_shared_history(
         fake_llm,
         BeatScript(
             deliberations=tuple(_deliberation() for _ in range(3)),
-            lines=(Speech(speaker="甲", listener="乙", text="抽屉里有封信。"),),
+            lines=(
+                Speech(
+                    speaker="甲",
+                    addressee="乙",
+                    visibility="private",
+                    text="抽屉里有封信。",
+                ),
+            ),
             changes=(
                 SpawnItem(
                     actor="甲",
@@ -2634,6 +2824,35 @@ def test_private_speech_and_rendering_never_enter_shared_history(
             assert "月球" not in prompt
             assert "七七八八" not in prompt
     assert "抽屉里有封信" not in _prompt_texts(fake_llm, DeliberationOutput)[3]
+
+
+def test_non_adjacent_move_is_rejected_rewritten_without_arrival(
+    world_config: WorldConfig, fake_llm: FakeLLM
+) -> None:
+    isolated = world_config.model_copy(
+        update={
+            "locations": [
+                location.model_copy(update={"exits": []}) for location in world_config.locations
+            ]
+        }
+    )
+    engine = Engine(isolated, fake_llm)
+    fake_llm.enqueue(_deliberation("乙留在房间。"))
+    fake_llm.enqueue(_deliberation("甲留在房间。"))
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[],
+            changes=[MoveSubject(subject="乙", to_location="hall")],
+            time_passed_minutes=5,
+        )
+    )
+    fake_llm.enqueue(SceneDecision(lines=[], changes=[], time_passed_minutes=2))
+    fake_llm.enqueue(SimulateOutput(narrative="乙留在房间里。"))
+    anyio.run(engine.run, 1)
+    assert engine.state().characters["乙"].location_id == "room"
+    assert fake_llm.calls.count(SceneDecision) == 2
+    assert "地点不相邻" in _prompt_texts(fake_llm, SceneDecision)[1]
+    assert not [event for event in engine.events() if "来到" in event.result]
 
 
 def test_departure_requires_declared_exit(world_config: WorldConfig, fake_llm: FakeLLM) -> None:

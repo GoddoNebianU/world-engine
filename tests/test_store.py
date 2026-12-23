@@ -248,6 +248,74 @@ def test_open_requires_core_files(tmp_path: Path) -> None:
         _ = RunStore.open(tmp_path, "no-such-save")
 
 
+def test_legacy_listener_event_migrates_without_widening_visibility(
+    tmp_path: Path, world_config: WorldConfig
+) -> None:
+    store, _state = _save(tmp_path, world_config)
+    root = tmp_path / "run1"
+    legacy_private = {
+        "start": 0,
+        "step": 1,
+        "kind": "speech",
+        "owner_name": "甲",
+        "intention": "",
+        "result": "私下说。",
+        "location_id": "room",
+        "influenced_names": ["乙"],
+        "visibility": "private",
+        "present_names": ["甲", "乙"],
+        "lines": [
+            {
+                "speaker": "甲",
+                "listener": "乙",
+                "text": "私下说。",
+                "act": "state",
+                "topic": "秘密",
+            }
+        ],
+    }
+    legacy_public = {
+        "start": 1,
+        "step": 2,
+        "kind": "narrative",
+        "owner_name": None,
+        "intention": "",
+        "result": "甲：「公开说。」",
+        "location_id": "room",
+        "influenced_names": ["甲", "乙"],
+        "visibility": "public",
+        "present_names": ["甲", "乙"],
+        "lines": [
+            {
+                "speaker": "甲",
+                "listener": None,
+                "text": "公开说。",
+                "act": "state",
+                "topic": "公开事项",
+            }
+        ],
+    }
+    path = root / "events.jsonl"
+    _ = path.write_text(
+        json.dumps(legacy_private, ensure_ascii=False)
+        + "\n"
+        + json.dumps(legacy_public, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded = list(store.load_events())
+    private_line = loaded[0].lines[0]
+    public_line = loaded[1].lines[0]
+    assert private_line.addressee == "乙"
+    assert private_line.visibility == "private"
+    assert public_line.addressee is None
+    assert public_line.visibility == "public"
+    dumped = private_line.model_dump_json()
+    assert '"listener"' not in dumped
+    assert '"addressee":"乙"' in dumped
+    assert '"visibility":"private"' in dumped
+
+
 def test_new_save_starts_with_empty_event_log(tmp_path: Path, world_config: WorldConfig) -> None:
     store, state = _save(tmp_path, world_config)
     path = tmp_path / "run1" / "events.jsonl"

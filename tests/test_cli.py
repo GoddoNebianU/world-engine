@@ -42,6 +42,7 @@ _SCRIPT: dict[str, object] = {
             "attributes": {},
             "room": None,
             "neighbors": [],
+            "exits": [],
         }
     ],
     "characters": [

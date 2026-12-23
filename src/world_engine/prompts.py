@@ -541,10 +541,19 @@ def events_text(
 
 
 def locations_text(state: WorldState) -> str:
-    """列出剧本中的所有合法地点（ID 与名称）。"""
-    lines = [f"- {loc.id}：{loc.name}" for loc in state.locations.values()]
+    """列出剧本中的所有合法地点（ID 与名称）以及可直达出口。"""
+    lines = [
+        (
+            f"- {loc.id}：{loc.name}（可直接前往：{'、'.join(loc.exits)}）"
+            if loc.exits
+            else f"- {loc.id}：{loc.name}"
+        )
+        for loc in state.locations.values()
+    ]
     exits = [loc.id for loc in state.locations.values() if loc.attributes.get("出口") == "是"]
     if exits:
         lines.append(f"只有在{'、'.join(exits)}才能用 depart 离开模拟区域。")
-        lines.append("区域内取物、挪车用 move 或 set_attribute。")
+        lines.append(
+            "区域内取物、挪车用 move 或 set_attribute；角色移动只能前往当前地点的直达出口。"
+        )
     return "\n".join(lines)

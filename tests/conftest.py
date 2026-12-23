@@ -47,10 +47,12 @@ def world_config() -> WorldConfig:
             LocationSpec(
                 card=LocationCard(id="room", name="房间", description="一个安静的房间。"),
                 neighbors=[],
+                exits=["hall"],
             ),
             LocationSpec(
                 card=LocationCard(id="hall", name="大厅", description="一个开阔的大厅。"),
                 neighbors=[],
+                exits=["room"],
             ),
         ],
         characters=[
@@ -64,7 +66,11 @@ def world_config() -> WorldConfig:
                             id="子甲",
                             text="甲的子目标。",
                             check=SpeechCheck(
-                                speaker="甲", audience="乙", act="commit", terms=["同意"]
+                                speaker="甲",
+                                audience="乙",
+                                act="commit",
+                                topic="问卷",
+                                terms=["同意"],
                             ),
                         )
                     ],

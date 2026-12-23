@@ -62,14 +62,17 @@ def _state(
         worldview=worldview,
         limits=limits if limits is not None else WorldLimits(),
         policies=policies if policies is not None else WorldPolicies(),
-        locations={"room": _loc("room", "房间"), "hall": _loc("hall", "大厅")},
+        locations={
+            "room": _loc("room", "房间", exits=["hall"]),
+            "hall": _loc("hall", "大厅", exits=["room"]),
+        },
         characters={"甲": _char("甲", "room")},
         items={"茶杯": _item("茶杯", "room", "甲")},
     )
 
 
-def _loc(id_: str, name: str) -> LocationState:
-    return LocationState(id=id_, name=name, description="描述。")
+def _loc(id_: str, name: str, *, exits: list[str] | None = None) -> LocationState:
+    return LocationState(id=id_, name=name, description="描述。", exits=exits or [])
 
 
 def _char(name: str, location_id: str) -> CharacterState:
@@ -427,6 +430,33 @@ def test_set_attribute_on_character_and_item() -> None:
     assert state.items["茶杯"].attributes["内容物"] == "空"
     outcome = state.apply_change(SetAttribute(subject="丙", attribute="心情", value="平静"))
     assert isinstance(outcome, Rejected)
+
+
+def test_character_move_rejects_non_adjacent_location_without_side_effects() -> None:
+    state = _state()
+    state.locations = {
+        "kitchen": _loc("kitchen", "厨房", exits=["living_room"]),
+        "living_room": _loc("living_room", "客厅", exits=["kitchen", "porch"]),
+        "porch": _loc("porch", "门廊", exits=["living_room"]),
+    }
+    state.characters = {"玛丽": _char("玛丽", "kitchen")}
+    state.items = {"茶杯": _item("茶杯", "kitchen", "玛丽")}
+    before = state.model_dump_json()
+    rejected = state.apply_change(MoveSubject(subject="玛丽", to_location="porch"))
+    assert isinstance(rejected, Rejected)
+    assert "地点不相邻" in rejected.reason
+    assert state.model_dump_json() == before
+    assert state.characters["玛丽"].location_id == "kitchen"
+    assert state.items["茶杯"].location_id == "kitchen"
+    same = state.apply_change(MoveSubject(subject="玛丽", to_location="kitchen"))
+    assert isinstance(same, Rejected)
+    assert state.model_dump_json() == before
+    moved = state.apply_change(MoveSubject(subject="玛丽", to_location="living_room"))
+    assert isinstance(moved, Applied)
+    assert state.characters["玛丽"].location_id == "living_room"
+    assert state.items["茶杯"].location_id == "living_room"
+    rebuilt = WorldState.model_validate_json(state.model_dump_json())
+    assert rebuilt.locations["kitchen"].exits == ["living_room"]
 
 
 def test_move_character_by_id_and_name() -> None:

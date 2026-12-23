@@ -12,6 +12,8 @@ from world_engine.schemas import (
     GoalTree,
     IntentCorrection,
     MainGoal,
+    Speech,
+    SpeechCheck,
     SubGoal,
     UpdateGoal,
     WaitSpec,
@@ -120,3 +122,32 @@ def test_deliberation_output_rejects_unknown_wait_kind() -> None:
         _ = DeliberationOutput.model_validate_json(
             '{"thoughts": "想着。", "intention": "等着。", "wait": {"kind": "move"}}'
         )
+
+
+def test_speech_check_requires_topic_or_terms_and_loads_legacy_terms() -> None:
+    with pytest.raises(ValidationError):
+        _ = SpeechCheck(speaker="甲", audience="乙", act="state")
+    assert (
+        SpeechCheck(speaker="甲", audience="乙", act="state", topic="钥匙在哪", terms=[]).topic
+        == "钥匙在哪"
+    )
+    legacy = SpeechCheck.model_validate_json(
+        '{"kind":"speech","speaker":"甲","audience":"乙","act":"ask","terms":["钥匙"]}'
+    )
+    assert legacy.topic == ""
+    assert legacy.terms == ["钥匙"]
+
+
+def test_speech_legacy_listener_maps_to_addressee_and_visibility() -> None:
+    private = Speech.model_validate_json(
+        '{"speaker":"甲","listener":"乙","text":"私下说。","act":"state"}'
+    )
+    assert private.addressee == "乙"
+    assert private.visibility == "private"
+    assert '"listener"' not in private.model_dump_json()
+    public = Speech.model_validate_json(
+        '{"speaker":"甲","listener":null,"text":"公开说。","act":"state"}'
+    )
+    assert public.addressee is None
+    assert public.visibility == "public"
+    assert '"listener"' not in public.model_dump_json()

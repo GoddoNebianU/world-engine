@@ -134,13 +134,14 @@ class SceneProposal:
     def errors(self, state: WorldState, present: set[str]) -> list[str]:
         """检查对话边界与角色在同一拍内的转场次数。"""
         errors = [
-            "发言者和耳语听者须为不同的在场角色。"
+            "发言者和对话对象须为不同的在场角色；私语须指定对话对象。"
             for line in self.result.lines
             if line.speaker not in present
             or (
-                line.listener is not None
-                and (line.listener not in present or line.listener == line.speaker)
+                line.addressee is not None
+                and (line.addressee not in present or line.addressee == line.speaker)
             )
+            or (line.visibility == "private" and line.addressee is None)
         ]
 
         moved: set[str] = set()
@@ -540,8 +541,15 @@ class Engine:
             for goal in proposal.legislation:
                 self._settle_goal(goal)
             lines = fresh_lines(self._events, proposal.present, proposal.result.lines)
-            public = [line for line in lines if line.listener is None]
-            facts = [f"{line.speaker}：「{line.text}」" for line in public]
+            public = [line for line in lines if line.visibility == "public"]
+            facts = [
+                (
+                    f"{line.speaker}对{line.addressee}：「{line.text}」"
+                    if line.addressee is not None
+                    else f"{line.speaker}：「{line.text}」"
+                )
+                for line in public
+            ]
             facts.extend(_describe_effect(state, change) for change in effects)
             record = "\n".join(facts) or "无人公开发言，现场没有可见变化。"
             prose = await self._pipeline.narrator.narrate(state, proposal.bundle, record)
@@ -573,7 +581,7 @@ class Engine:
             for update in observed_completions(state, event):
                 self._settle_goal(update)
             for line in lines:
-                if line.listener is None:
+                if line.visibility != "private" or line.addressee is None:
                     continue
                 private = WorldEvent(
                     start=state.clock,
@@ -585,8 +593,8 @@ class Engine:
                     result=line.text,
                     location_id=proposal.location_id,
                     visibility="private",
-                    influenced_names=[line.listener],
-                    present_names=[line.speaker, line.listener],
+                    influenced_names=[line.addressee],
+                    present_names=[line.speaker, line.addressee],
                     nearby_names=[],
                 )
                 self._events.append(private)

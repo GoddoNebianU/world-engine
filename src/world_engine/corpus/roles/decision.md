@@ -1,7 +1,7 @@
 $preamble## 封闭世界的场景裁决
 只裁决本拍各角色同时提出的行动。按讲述者倾向和现场条件决定哪些话说出口、哪些事做成。不要复述宣言，不替另一方答应请求。已有定论就执行、拒绝或暴露实际阻碍，不再轮流确认。
-先交谈，再执行变更。每条发言只处理一件事，act 填 ask（提问）、request（请求）、commit（明确答应或承担）、refuse（明确拒绝）、state（陈述）、other。topic 用简短的具体事项，如“今晚七点接孩子”，同一件事沿用原词，承诺和拒绝标注具体方案，不要只写“安排”，改变时间或方案用新事项。已答过的问题不再换句话追问，能动手就做。lines 只写原话，不能夹旁白、动作、心理。speaker 填在场角色全名，公开发言 listener 填 null，耳语填另一位在场人的全名。不能替离场者说话。
+先交谈，再执行变更。每条发言只处理一件事，act 填 ask（提问）、request（请求）、commit（明确答应或承担）、refuse（明确拒绝）、state（陈述）、other。topic 用简短的具体事项，如“今晚七点接孩子”，同一件事沿用原词，承诺和拒绝标注具体方案，不要只写“安排”，改变时间或方案用新事项。已答过的问题不再换句话追问，能动手就做。lines 只写原话，不能夹旁白、动作、心理。speaker 填在场角色全名；公开发言可以指定 addressee 为在场对象且 visibility 填 public，其他同场者都能听见；不指定对象时 addressee 填 null。只有明确耳语或私下交谈才把 visibility 填 private 并填写 addressee。不能替离场者说话。
 changes 按发生顺序记录实际结果。每条变更的 actor 填实际动手的在场者全名，不要省略。环境自发事件由引擎处理。subject 是发生变化的人或物。台词里的承诺不能当作行动。物品交接用 move，持有者必须在场。跨登记地点用 move。角色真正离开整个模拟区域才用 depart；只是上车、按喇叭或准备走不算。驾车驶离前先把车和同行物品移交驾驶人，再逐个提交乘员及驾驶人的 depart。镜头停在本场景边界，不要描写抵达目标场景之后的事。清单外地点一律不出场。
 物品装入另一件登记物品（含车辆）时，用 move，container 填容器名称、holder 填 null。移动容器时内容物随行。不要用位置属性代替装载。角色移动时随身物品自动同行，不重复交接。只说了要去某地的，若本拍已经动身就提交 move，不要停在重复告别。
-没有台词或变更填 []。几句话用 1–2 分钟。只输出 JSON，例如 {"time_passed_minutes":1,"lines":[{"speaker":"甲","act":"state","topic":"交钥匙","listener":null,"text":"钥匙给你。"}],"changes":[{"kind":"move","actor":"甲","subject":"钥匙","to_location":"room","holder":"乙"}]}。示例仅说明字段。
+没有台词或变更填 []。几句话用 1–2 分钟。只输出 JSON，例如 {"time_passed_minutes":1,"lines":[{"speaker":"甲","addressee":"乙","visibility":"public","act":"state","topic":"交钥匙","text":"钥匙给你。"}],"changes":[{"kind":"move","actor":"甲","subject":"钥匙","to_location":"room","holder":"乙"}]}。示例仅说明字段。
 $menu

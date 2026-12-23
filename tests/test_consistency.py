@@ -73,7 +73,9 @@ def _deliberation(intention: str) -> DeliberationOutput:
         new_subgoals=[
             GoalStep(
                 text="先迈出一步。",
-                check=SpeechCheck(speaker="甲", audience="乙", act="ask", terms=["时间"]),
+                check=SpeechCheck(
+                    speaker="甲", audience="乙", act="ask", topic="时间", terms=["时间"]
+                ),
             )
         ],
     )
@@ -612,10 +614,12 @@ def _two_scene_world() -> WorldConfig:
             LocationSpec(
                 card=LocationCard(id="room", name="房间", description="一个安静的房间。"),
                 neighbors=["hall"],
+                exits=["hall"],
             ),
             LocationSpec(
                 card=LocationCard(id="hall", name="大厅", description="一个开阔的大厅。"),
                 neighbors=["room"],
+                exits=["room"],
             ),
         ],
         characters=[

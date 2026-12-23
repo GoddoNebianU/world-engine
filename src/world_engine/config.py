@@ -98,6 +98,7 @@ class LocationSpec(BaseModel):
 
     card: LocationCard
     neighbors: list[str]
+    exits: list[str]
 
 
 class CharacterSpec(BaseModel):
@@ -251,6 +252,7 @@ class _RawLocation(BaseModel):
     attributes: dict[str, str]
     room: str | None = Field(min_length=1)
     neighbors: list[str]
+    exits: list[str]
 
 
 class _RawItem(BaseModel):
@@ -519,6 +521,12 @@ def _resolve_locations(raws: list[_RawLocation], path: Path) -> list[LocationSpe
                 path,
                 f"地点 {entry.id} 邻接引用未知地点 {'、'.join(dangling)}",
             )
+        dangling_exits = [target for target in entry.exits if target not in ids]
+        if dangling_exits:
+            raise ConfigError(
+                path,
+                f"地点 {entry.id} 出口引用未知地点 {'、'.join(dangling_exits)}",
+            )
         if entry.room is not None:
             if entry.room in room_owner:
                 first = room_owner[entry.room]
@@ -536,6 +544,7 @@ def _resolve_locations(raws: list[_RawLocation], path: Path) -> list[LocationSpe
                     attributes=dict(entry.attributes),
                 ),
                 neighbors=list(entry.neighbors),
+                exits=list(entry.exits),
             )
         )
     return specs

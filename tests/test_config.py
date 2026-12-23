@@ -37,6 +37,7 @@ _BASE: dict[str, object] = {
             "attributes": {},
             "room": None,
             "neighbors": [],
+            "exits": [],
         },
         {
             "id": "hall",
@@ -45,6 +46,7 @@ _BASE: dict[str, object] = {
             "attributes": {},
             "room": None,
             "neighbors": [],
+            "exits": [],
         },
     ],
     "characters": [
@@ -163,6 +165,7 @@ def test_nested_keys_are_required(tmp_path: Path, parent: str, key: str) -> None
     [
         ("locations", "description"),
         ("locations", "room"),
+        ("locations", "exits"),
         ("characters", "persona"),
         ("characters", "speech_style"),
         ("characters", "goal_invincible"),
@@ -225,6 +228,11 @@ def test_dangling_neighbors_and_relations_rejected(tmp_path: Path) -> None:
     _entry(neighbor, "locations", 0)["neighbors"] = ["nowhere"]
     with pytest.raises(ConfigError, match="邻接引用未知地点"):
         _ = load_config(_config_file(tmp_path, neighbor))
+
+    exits = _mutated()
+    _entry(exits, "locations", 0)["exits"] = ["nowhere"]
+    with pytest.raises(ConfigError, match="出口引用未知地点"):
+        _ = load_config(_config_file(tmp_path, exits))
 
     relation = _mutated()
     relation["relations"] = {"丙": "未知角色的关系。"}
@@ -333,6 +341,7 @@ def test_goal_rejects_unknown_listener(tmp_path: Path) -> None:
                     "speaker": "甲",
                     "audience": "陌生人",
                     "act": "commit",
+                    "topic": "约定时间",
                     "terms": ["明天"],
                 },
             }
