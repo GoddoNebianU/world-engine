@@ -8,10 +8,10 @@ from world_engine.prompts import IntentionEntry
 from world_engine.schemas import (
     AddSubGoal,
     DeliberationOutput,
+    GoalChange,
     LegislativeMandate,
     MainGoal,
     SetMainline,
-    StateChange,
     SubGoal,
 )
 from world_engine.state import Minutes, StandingIntention, absolutize_wait
@@ -42,28 +42,52 @@ def mandate_satisfied(mandate: LegislativeMandate, deliberation: DeliberationOut
 
 
 def mint_legislation(
-    name: str, mandate: LegislativeMandate | None, deliberation: DeliberationOutput
-) -> list[StateChange]:
+    name: str,
+    mandate: LegislativeMandate | None,
+    deliberation: DeliberationOutput,
+    *,
+    close_on_subgoals: bool = True,
+) -> list[GoalChange]:
     """根据角色思考输出中的新主线或子目标，构造对应的目标变更对象。"""
     match mandate:
         case "mainline" if deliberation.new_mainline is not None:
-            return [SetMainline(subject=name, main=MainGoal(text=deliberation.new_mainline))]
+            return [
+                SetMainline(
+                    subject=name,
+                    main=MainGoal(
+                        text=deliberation.new_mainline,
+                        close_on_subgoals=close_on_subgoals,
+                    ),
+                )
+            ]
         case "subgoals" if deliberation.new_subgoals:
             return [
-                AddSubGoal(subject=name, sub=SubGoal(id=f"台阶{index}", text=text))
-                for index, text in enumerate(deliberation.new_subgoals, start=1)
+                AddSubGoal(
+                    subject=name,
+                    sub=SubGoal(
+                        id=f"台阶{index}",
+                        text=step.text,
+                        check=step.check,
+                    ),
+                )
+                for index, step in enumerate(deliberation.new_subgoals, start=1)
             ]
         case _:
             return []
 
 
 def stash_legislation(
-    legislation: dict[str, list[StateChange]],
+    legislation: dict[str, list[GoalChange]],
     character: CharacterState,
     deliberation: DeliberationOutput,
 ) -> None:
     """生成并按角色名暂存本回合的目标变更；若无新增目标则清理该角色的暂存记录。"""
-    minted = mint_legislation(character.name, legislative_mandate(character), deliberation)
+    minted = mint_legislation(
+        character.name,
+        legislative_mandate(character),
+        deliberation,
+        close_on_subgoals=character.goal_tree.main.close_on_subgoals,
+    )
     if minted:
         legislation[character.name] = minted
     else:

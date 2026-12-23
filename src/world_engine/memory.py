@@ -7,10 +7,36 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from world_engine.events import event_visible_to
 from world_engine.state import CharacterState, MemoryEntry, Minutes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from world_engine.events import WorldEvent
+    from world_engine.state import WorldState
+
+
+def remember(state: WorldState, event: WorldEvent, number: int) -> None:
+    """逐人投影已提交事件，来源是当前存档中从一开始的事件行号。"""
+    for character in state.characters.values():
+        if not event_visible_to(
+            event,
+            character.name,
+            character.location_id,
+            viewer_neighbors=frozenset(state.locations[character.location_id].neighbors),
+        ):
+            continue
+        if character.name in (event.nearby_names or []):
+            text = "（隔处传来）" + event.result[:80]
+        elif event.kind == "speech":
+            text = (
+                f"{event.owner_name}对{'、'.join(event.influenced_names)}私下说：「{event.result}」"
+            )
+        else:
+            text = event.result
+        if text.strip():
+            character.memories.append(MemoryEntry(t=event.start, text=text, source_ids=(number,)))
 
 
 def append_notes(character: CharacterState, notes: Sequence[str], t: Minutes) -> int:
@@ -36,4 +62,9 @@ def condense(character: CharacterState, keep_last: int, summary: str) -> None:
         return
     oldest_t = character.memories[0].t
     kept = character.memories[-keep_last:] if keep_last > 0 else []
-    character.memories = [MemoryEntry(t=oldest_t, text=f"[早期记忆摘要] {summary}"), *kept]
+    older = character.memories[: len(character.memories) - len(kept)]
+    sources = tuple(dict.fromkeys(i for entry in older for i in entry.source_ids))
+    character.memories = [
+        MemoryEntry(t=oldest_t, text=f"[早期记忆摘要] {summary}", source_ids=sources),
+        *kept,
+    ]

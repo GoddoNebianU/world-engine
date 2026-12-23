@@ -22,7 +22,6 @@ from pydantic import BaseModel, ValidationError
 from world_engine.schemas import (
     CondenseOutput,
     DeliberationOutput,
-    MemoryBatchOutput,
 )
 
 if TYPE_CHECKING:
@@ -33,21 +32,10 @@ _ = load_dotenv()
 _log = logging.getLogger("world_engine")
 
 
-# 思考模式默认使用 high 档，长思维链是高频轻量调用的主要耗时与成本来源：
-# 想法生成、记忆整理、记忆压缩与叙事审校等轻量任务统一使用 low 档（DeepSeek 支持 low/high/max），
-# 而场景叙事、状态提取与导演评估则保持配置的默认思考档位。
-# simulation 子包中的轻量 schema（如 ReviewVerdict）通过 register_low_effort 注册，
-# 避免本模块反向导入 simulation。
 _LOW_EFFORT_SCHEMAS: Final[set[type[BaseModel]]] = {
     CondenseOutput,
     DeliberationOutput,
-    MemoryBatchOutput,
 }
-
-
-def register_low_effort(schema: type[BaseModel]) -> None:
-    """将指定的输出模型注册为使用 low 思考档位。"""
-    _LOW_EFFORT_SCHEMAS.add(schema)
 
 
 def uses_low_effort(schema: type[BaseModel]) -> bool:
@@ -60,6 +48,8 @@ type Messages = list[tuple[str, str]]
 T = TypeVar("T", bound=BaseModel)
 
 _MAX_ATTEMPTS: int = 5
+_REQUEST_SECONDS = 65
+_TOTAL_SECONDS = 150
 
 # 上游安全层拒绝作答时的重发上限：拒答与空输出都可能是偶发的，原样重发一次换个机会；
 # 提示词被硬拦截则是确定性的，重发只会重复被拒，因此立即失败。
@@ -138,6 +128,10 @@ class LLMFormatError(Exception):
 
     @override
     def __str__(self) -> str:
+        if self.kind == "transport":
+            return f"{self.schema_name} 传输失败：{self.detail}"
+        if self.kind == "timeout":
+            return f"{self.schema_name} 调用超时：{self.detail}"
         if self.kind == "format":
             return f"{self.schema_name} 校验失败：{self.detail}"
         return f"{self.schema_name} 调用被拒绝（{self.kind}）：{self.detail}"
@@ -196,7 +190,8 @@ class DeepSeekClient:
             return _LangChainModel(
                 ChatOpenAI(
                     model=model_name,
-                    max_retries=2,
+                    max_retries=0,
+                    timeout=float(_REQUEST_SECONDS),
                     base_url=settings.base_url,
                     reasoning_effort=effort,
                     model_kwargs={"response_format": {"type": "json_object"}},
@@ -215,6 +210,11 @@ class DeepSeekClient:
         拒答，因此这类失败绝不写入对话上下文。
         只有在所有重试次数用尽后才会抛出 ``LLMFormatError``，并汇总打印一条告警日志。
         """
+        with anyio.move_on_after(_TOTAL_SECONDS):
+            return await self._complete(messages, schema)
+        raise LLMFormatError(schema.__name__, "模型调用超过总时限", "timeout")
+
+    async def _complete(self, messages: Messages, schema: type[T]) -> T:
         conversation: Messages = list(messages)
         light = uses_low_effort(schema)
         chat = self._light if light else self._standard
@@ -225,9 +225,11 @@ class DeepSeekClient:
         rejects = 0
         for attempt in range(_MAX_ATTEMPTS):
             try:
-                message: AIMessage = await chat.ainvoke(conversation)
+                with anyio.fail_after(_REQUEST_SECONDS):
+                    message: AIMessage = await chat.ainvoke(conversation)
             except Exception as err:  # noqa: BLE001
                 # 网络或接口瞬时异常：等待退避后原样重试（CancelledError 不会被 Exception 捕获）。
+                kind = "timeout" if isinstance(err, TimeoutError) else "transport"
                 detail = f"{type(err).__name__}: {err}"
                 failures.append(detail)
                 if attempt < _MAX_ATTEMPTS - 1:
@@ -248,6 +250,7 @@ class DeepSeekClient:
             try:
                 return schema.model_validate_json(_clean_json(text))
             except (ValidationError, json.JSONDecodeError) as err:
+                kind = "format"
                 detail = str(err)
                 failures.append(f"{type(err).__name__}: {detail}")
                 conversation.append(("assistant", text))

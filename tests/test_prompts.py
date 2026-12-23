@@ -15,7 +15,6 @@ from world_engine.prompts import (
     condense_messages,
     deliberation_messages,
     director_messages,
-    memory_batch_messages,
     render_goal_tree,
 )
 from world_engine.schemas import (
@@ -27,7 +26,7 @@ from world_engine.schemas import (
     SubGoal,
     Worldview,
 )
-from world_engine.state import Minutes, StandingIntention, initial_state
+from world_engine.state import MemoryEntry, Minutes, StandingIntention, initial_state
 
 if TYPE_CHECKING:
     from world_engine.config import WorldConfig
@@ -63,7 +62,7 @@ def test_deliberation_prompt_documents_wait_channel(world_config: WorldConfig) -
     assert '"wait"' in output_block  # 输出结构区含 wait 字段
     assert "等待" in text  # 规则行说明等待通道
     assert "until_offset" in text
-    assert "无论发生在哪里的相关事件都算等到" in text  # location 只认当前地点或留空
+    assert "只有自己能感知的事件才算等到" in text  # location 只认当前地点或留空
 
 
 def test_deliberation_prompt_documents_speech_channel(world_config: WorldConfig) -> None:
@@ -75,15 +74,15 @@ def test_deliberation_prompt_documents_speech_channel(world_config: WorldConfig)
     assert "顺口说" in text  # 规则行说明台词通道
 
 
-def test_anti_dramatization_protocol_is_global_guidance(world_config: WorldConfig) -> None:
+def test_shared_prompt_limits_character_knowledge(world_config: WorldConfig) -> None:
     state = initial_state(world_config)
     context = CharacterContext(character=state.characters["甲"], visible_events=[])
     thought = deliberation_messages(state, context)[0][1]
     director_sys = director_messages(state, [], act_above=70)[0][1]
     for text in (thought, director_sys):
-        assert "ANTI-DRAMATIZATION PROTOCOL" in text  # 全局写作纪律进所有叙事类提示词
-        assert "[BAN: MIND READING]" in text
-    assert "ANTI-DRAMATIZATION" not in condense_messages([])[0][1]  # 机械压缩保持精简
+        assert "角色只根据自己感知的事实行动" in text  # 全局写作纪律进所有叙事类提示词
+        assert "不要替玩家揣测内心" in text
+    assert "不要替玩家揣测内心" not in condense_messages([])[0][1]  # 机械压缩保持精简
 
 
 def test_goal_tree_rendering_marks_ready_and_blocked(world_config: WorldConfig) -> None:
@@ -212,7 +211,7 @@ def test_changes_menu_never_offers_roster_spawns(world_config: WorldConfig) -> N
     assert "spawn_item" not in text  # 物品生命周期关闭时菜单不含物品增删
     assert "set_attribute" in text
     assert "move" in text
-    assert "update_goal" in text
+    assert "update_goal" not in text
 
 
 def test_director_prompt_judges_by_evidence_and_renders_pending(
@@ -255,22 +254,21 @@ def test_director_prompt_carries_intent_alignment_and_story_brief(
     assert '"corrections"' in text  # 输出结构含纠偏字段
 
 
-def test_deliberation_prompt_embeds_director_directive(world_config: WorldConfig) -> None:
+def test_deliberation_gets_rethink_signal_without_director_text(world_config: WorldConfig) -> None:
     state = initial_state(world_config)
     context = CharacterContext(character=state.characters["甲"], visible_events=[])
     assert "### 纠偏（导演指令）" not in _text(deliberation_messages(state, context))
     corrected = _text(deliberation_messages(state, context, director_directive="翻查台账。"))
     assert "### 纠偏（导演指令）" in corrected
-    assert "翻查台账。" in corrected
+    assert "翻查台账。" not in corrected
 
 
 def test_prompts_carry_human_first_character_rule(world_config: WorldConfig) -> None:
     state = initial_state(world_config)
     context = CharacterContext(character=state.characters["甲"], visible_events=[])
     thought = _text(deliberation_messages(state, context))
-    assert "人物设定只是底色" in thought  # 身份决定他如何面对反应，不代表他没有普通人的反应
-    assert "不要每个念头" in thought  # 不每个念头都扣着招牌特征演
-    assert "会累、会怕、会走神" in thought
+    assert "不要复述记忆或人设" in thought
+    assert "不预设他人反应和成败" in thought
 
 
 def test_storyteller_block_reaches_thought_and_director(
@@ -287,13 +285,6 @@ def test_storyteller_block_reaches_thought_and_director(
         assert "### 讲述者" in text
         assert "冷面史官" in text
         assert "克制冷峻，少反转。" in text
-
-
-def test_memory_batch_prompt_forbids_fabrication(world_config: WorldConfig) -> None:
-    state = initial_state(world_config)
-    text = _text(memory_batch_messages(state, [state.characters["甲"]], []))
-    assert "只能归纳该角色可感知事件里明确写出的事实" in text
-    assert "与感知者列表中的姓名完全一致" in text
 
 
 def test_director_prompt_carries_tension_baseline_and_threshold(
@@ -386,16 +377,6 @@ def test_deliberation_renders_adjacent_loud_with_prefix(world_config: WorldConfi
     assert "玻璃碎了一地。" in text
 
 
-def test_memory_batch_prompt_routes_adjacent_loud(world_config: WorldConfig) -> None:
-    state = initial_state(world_config)
-    state.locations["room"].neighbors = ["hall"]
-    text = _text(memory_batch_messages(state, [state.characters["甲"]], [_loud_boom()]))
-    assert "（隔处传来）" in text  # 邻接 loud 进入感知者区块并带隔处前缀
-    plain = initial_state(world_config)
-    plain_text = _text(memory_batch_messages(plain, [plain.characters["甲"]], [_loud_boom()]))
-    assert "玻璃碎了一地。" not in plain_text  # 无邻接声明：不可感知，不进区块
-
-
 def test_item_privacy_observer_cannot_see_private_attrs(world_config: WorldConfig) -> None:
     from world_engine.state import ItemState  # noqa: PLC0415 — 测试自包含局部依赖
 
@@ -417,3 +398,27 @@ def test_item_privacy_observer_cannot_see_private_attrs(world_config: WorldConfi
     own_text = _text(deliberation_messages(state, own_context))
     assert "金币与珠宝" in own_text  # 自己的私密属性可见
     assert "龙骨印章" in own_text
+
+
+def test_background_survives_recent_window_without_leaking(world_config: WorldConfig) -> None:
+    state = initial_state(world_config)
+    person = state.characters["甲"]
+    person.card = person.card.model_copy(update={"memories": ["我答应替她保密。"]})
+    person.memories = [MemoryEntry(t=Minutes(i), text=f"第{i}件事。") for i in range(16)]
+    for who in ("甲", "乙"):
+        prompt = _text(deliberation_messages(state, CharacterContext(state.characters[who], [])))
+        assert ("我答应替她保密。" in prompt) == (who == "甲")
+
+
+def test_global_director_notes_never_feed_actor(world_config: WorldConfig) -> None:
+    state = initial_state(world_config)
+    person = state.characters["甲"]
+    person.goal_tree = GoalTree(
+        main=MainGoal(text="等候。", note="乙在隔壁拆信。"),
+        subs=[SubGoal(id="查看", text="等信。", note="乙看过密函。")],
+    )
+    private = _text(deliberation_messages(state, CharacterContext(person, [])))
+    director = _text(director_messages(state, [], 70))
+    for note in ("乙在隔壁拆信。", "乙看过密函。"):
+        assert note not in private
+        assert note in director

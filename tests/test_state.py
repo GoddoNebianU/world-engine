@@ -676,3 +676,44 @@ def test_absolutize_wait_demotes_foreign_location_with_warning(
     assert wait.location is None  # 等待只认本地或任何地方，跨场按任何地方处理
     assert wait.until == Minutes(250)
     assert any("等待地点" in record.message for record in caplog.records)
+
+
+def test_nested_container_moves_with_carrier_and_can_be_unpacked() -> None:
+    state = _state()
+    state.items["包"] = _item("包", "room", None)
+    state.items["车"] = _item("车", "room", None)
+    for change in (
+        MoveSubject(subject="茶杯", to_location="room", container="包"),
+        MoveSubject(subject="包", to_location="room", container="车"),
+        MoveSubject(subject="车", to_location="room", holder="甲"),
+        MoveSubject(subject="甲", to_location="hall"),
+    ):
+        assert isinstance(state.apply_change(change), Applied)
+    assert state.container_chain("茶杯") == {"茶杯", "包", "车"}
+    assert all(i.location_id == "hall" and i.holder == "甲" for i in state.items.values())
+    assert isinstance(state.apply_change(MoveSubject(subject="包", to_location="hall")), Applied)
+    assert state.items["茶杯"].holder is None
+    assert state.items["茶杯"].container == "包"
+    assert state.items["车"].holder == "甲"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        MoveSubject(subject="茶杯", to_location="room", container="茶杯"),
+        MoveSubject(subject="包", to_location="room", container="茶杯"),
+        MoveSubject(subject="包", to_location="room", container="未知"),
+        MoveSubject(subject="茶杯", to_location="room", container="包", holder="甲"),
+        MoveSubject(subject="茶杯", to_location="hall", container="包"),
+        RemoveItem(subject="包"),
+    ],
+)
+def test_container_rejection_is_atomic(change: MoveSubject | RemoveItem) -> None:
+    state = _state()
+    state.items["包"] = _item("包", "room", None)
+    assert isinstance(
+        state.apply_change(MoveSubject(subject="茶杯", to_location="room", container="包")), Applied
+    )
+    before = state.model_dump()
+    assert isinstance(state.apply_change(change), Rejected)
+    assert state.model_dump() == before

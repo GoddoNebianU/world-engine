@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from world_engine.schemas import (  # pydantic needs this at runtime for field building
     GOAL_STATUS_LABELS,
     Propagation,
+    Speech,
+    StateChange,
     Visibility,
 )
 from world_engine.state import (  # noqa: TC001  # pydantic needs this at runtime for field building
@@ -20,7 +22,7 @@ from world_engine.state import (  # noqa: TC001  # pydantic needs this at runtim
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
 type EventKind = Literal["action", "environment", "speech", "goal", "narrative"]
@@ -45,11 +47,18 @@ class WorldEvent(BaseModel):
     owner_name: str | None
     intention: str
     result: str
+    prose: str | None = None
+    effects: list[StateChange] = Field(default_factory=list)
+    lines: list[Speech] = Field(default_factory=list)
+    speakers: list[str] = Field(default_factory=list)
     location_id: str
     influenced_names: list[str] = Field(default_factory=list)
     visibility: Visibility = "public"
     propagation: Propagation = "normal"  # 传播范围：loud 表示动静很大，相邻地点也能听见
     goal_node: str | None = None  # 仅用于 kind="goal"：记录 main 或子目标 ID
+    # 事件发生当时冻结的观众：None 代表旧存档事件，走地点兼容逻辑；空列表代表当时确实无人。
+    present_names: list[str] | None = None
+    nearby_names: list[str] | None = None
 
     @model_validator(mode="after")
     def _check_interval(self) -> WorldEvent:
@@ -67,6 +76,8 @@ def environment_event(  # noqa: PLR0913 — 环境事件工厂函数，按字段
     location_id: str,
     influenced_names: list[str],
     propagation: Propagation = "normal",
+    present_names: list[str] | None = None,
+    nearby_names: list[str] | None = None,
 ) -> WorldEvent:
     """构造一条世界环境事件（用于到期定时器与条件触发器）。"""
     return WorldEvent(
@@ -79,6 +90,8 @@ def environment_event(  # noqa: PLR0913 — 环境事件工厂函数，按字段
         location_id=location_id,
         influenced_names=influenced_names,
         propagation=propagation,
+        present_names=present_names,
+        nearby_names=nearby_names,
     )
 
 
@@ -122,7 +135,7 @@ def retire_milestone_event(
 class EventLog:
     """内存中的事件流容器（MUTABLE_OK），负责维护事件列表并增量追加写入 JSONL 文件。"""
 
-    def __init__(self, events: Sequence[WorldEvent] = ()) -> None:
+    def __init__(self, events: Iterable[WorldEvent] = ()) -> None:
         """使用已持久化的初始事件序列创建事件日志。"""
         self._events: list[WorldEvent] = list(events)
         self._flushed: int = len(self._events)
@@ -139,9 +152,49 @@ class EventLog:
         """追加一条新事件。"""
         self._events.append(event)
 
+    def since(self, offset: int) -> list[WorldEvent]:
+        """返回从指定偏移起追加的事件，不复制此前的整段历史。"""
+        return self._events[offset:]
+
     def recent(self, limit: int = 50) -> list[WorldEvent]:
         """返回最近发生的 ``limit`` 条事件（不限地点）。"""
         return self._events[-limit:]
+
+    def scene_history(
+        self,
+        scene_id: str,
+        neighbors: frozenset[str],
+        present_names: Sequence[str] | None = None,
+    ) -> list[WorldEvent]:
+        """取上次本场叙事、到达等动作以及其后可听见的环境事件。
+
+        传入 ``present_names`` 时，带冻结观众名单的新事件只在本场当前全体角色
+        当时都能感知时才进入历史，避免新来者回看旧对话。
+        """
+        history: list[WorldEvent] = []
+        audience = frozenset(present_names) if present_names is not None else None
+        for event in reversed(self._events):
+            if event.visibility != "public":
+                continue
+            explicit = event.present_names is not None or event.nearby_names is not None
+            if explicit and audience is not None:
+                seen = set(event.present_names or [])
+                if event.propagation == "loud":
+                    seen.update(event.nearby_names or [])
+                if not audience or not audience <= seen:
+                    continue
+            local = event.location_id == scene_id
+            if local and event.kind == "narrative":
+                history.append(event)
+                break
+            if local and event.kind == "action":
+                history.append(event)
+                continue
+            if event.kind == "environment" and (
+                local or (event.location_id in neighbors and event.propagation == "loud")
+            ):
+                history.append(event)
+        return history[::-1]
 
     def perceive(
         self,
@@ -199,25 +252,31 @@ def event_visible_to(
 ) -> bool:
     """判断指定角色是否能够感知到该事件。
 
-    事件发起人与被点名的受影响角色始终可见；私密事件对其他所有人不可见；
-    公开事件对同一地点的角色可见，若传播级别为 ``loud`` 则对相邻地点的角色也可见。
+    事件发起人与被点名的受影响角色始终可见；私密事件对其他所有人不可见。
+    新事件在发生时冻结了直接在场与邻场听众名单，只有名单内的人可见；
+    旧存档事件缺少名单字段时才按当前地点与邻接 ``loud`` 兼容判断。
     """
     if viewer_name == event.owner_name or viewer_name in event.influenced_names:
         return True
     if event.visibility == "private":
         return False
+    if event.present_names is not None or event.nearby_names is not None:
+        if event.present_names is not None and viewer_name in event.present_names:
+            return True
+        return event.nearby_names is not None and viewer_name in event.nearby_names
     if event.location_id == viewer_location_id:
         return True
     return event.propagation == "loud" and event.location_id in viewer_neighbors
 
 
-def render_events(
+def render_events(  # noqa: PLR0913 — 事件渲染需要保留各可选展示参数
     events: Sequence[WorldEvent],
     location_names: dict[str, str],
     *,
     clip: int | None = None,
     full_step: int | None = None,
     loud_from: frozenset[str] = frozenset(),
+    viewer_name: str | None = None,
 ) -> str:
     """将事件列表渲染为紧凑的提示词文本。
 
@@ -239,7 +298,13 @@ def render_events(
         owner = event.owner_name if event.owner_name is not None else "（世界）"
         place = location_names.get(event.location_id, event.location_id)
         head = f"[回合{event.step}｜{place}] {owner}"
-        loud = event.kind != "speech" and event.location_id in loud_from
+        heard_from_afar = (
+            viewer_name is not None
+            and event.nearby_names is not None
+            and viewer_name in event.nearby_names
+            and (event.present_names is None or viewer_name not in event.present_names)
+        )
+        loud = event.kind != "speech" and (event.location_id in loud_from or heard_from_afar)
         if event.kind == "speech":
             to = "、".join(event.influenced_names)
             detail = (
@@ -248,8 +313,8 @@ def render_events(
                 else f"开口说：{trim(event.result, event, loud=loud)}"
             )
         elif event.kind == "narrative":
-            # 叙事事件在提示词中仅回放各角色的行动意图，避免长篇叙事正文撑爆上下文。
-            detail = trim(event.intention, event, loud=loud) or "（叙事）"
+            # 记忆与目标判定依据已发生的结果。
+            detail = trim(event.result, event, loud=loud)
         else:
             intention = trim(event.intention, event, loud=loud)
             result = trim(event.result, event, loud=loud)

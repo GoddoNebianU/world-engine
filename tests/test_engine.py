@@ -1,11 +1,7 @@
 """引擎主循环集成测试：基于确定性 FakeLLM 验证连续节拍推进全流程。
 
 同一时间边界上同场景的全体就绪角色并行宣言，一次叙事合成调用产出整拍场面。
-消费顺序由引擎的 sorted 迭代固定：想法按名字序（码点序 丙 < 乙 < 甲，跨场景按
-地点 id 先后）→ 每场景一次叙事合成（SimulateOutput）→ 审校与提取（ReviewVerdict
-与 ExtractOutput，FakeLLM 按类型分桶）→ 维护两阶段（记忆批次与导演评估，跨类型
-消费顺序不固定）→ 提取变更走唯一准入门，narrative 事件把在场者记入影响名单（全员
-下一拍重想）。
+场景裁决通过准入后落账成文，再执行记忆与导演评估。
 """
 
 from __future__ import annotations
@@ -42,26 +38,25 @@ from world_engine.events import (
     render_events,
 )
 from world_engine.injection import Injected, UnknownCharacter
+from world_engine.memory import append_notes
 from world_engine.schemas import (
-    AddSubGoal,
     CharacterCard,
     CondenseOutput,
     DeliberationOutput,
+    DepartSubject,
     DirectorOutput,
     GoalProgress,
+    GoalStep,
     GoalTree,
     IntentCorrection,
     LocationCard,
     MainGoal,
-    MemoryBatchOutput,
-    MemoryNotes,
     MoveSubject,
+    SceneChange,
     ScheduleEvent,
     SetAttribute,
-    SetMainline,
-    SpawnCharacter,
-    SpawnLocation,
-    StateChange,
+    SpawnItem,
+    SpeechCheck,
     SubGoal,
     UpdateGoal,
     WaitKind,
@@ -69,9 +64,9 @@ from world_engine.schemas import (
     WorldTrigger,
 )
 from world_engine.simulation.models import (
-    ExtractOutput,
-    ReviewVerdict,
+    SceneDecision,
     SimulateOutput,
+    Speech,
 )
 from world_engine.state import (
     Applied,
@@ -98,6 +93,14 @@ _CANNED_SUBGOALS: tuple[str, ...] = ("先迈出第一步。", "再迈出第二�
 _DEFAULT_INTENTIONS = count(1)
 
 
+def _checks(texts: tuple[str, ...]) -> list[GoalStep]:
+    """构造带问话验收条件的测试目标。"""
+    return [
+        GoalStep(text=text, check=SpeechCheck(speaker="乙", audience="甲", act="ask", terms=[text]))
+        for text in texts
+    ]
+
+
 def _deliberation(  # noqa: PLR0913 — 预置响应的快捷构造函数，逐项具名最易读
     intention: str | None = None,
     *,
@@ -115,7 +118,7 @@ def _deliberation(  # noqa: PLR0913 — 预置响应的快捷构造函数，逐�
         speech=speech,
         horizon_minutes=horizon,
         targets=[],
-        new_subgoals=list(subgoals),
+        new_subgoals=_checks(subgoals),
         new_mainline=mainline,
     )
 
@@ -126,11 +129,11 @@ class BeatOutcome:
 
     result: str
     duration_minutes: int = 5
-    changes: tuple[StateChange, ...] = ()
+    changes: tuple[SceneChange, ...] = ()
 
 
 def _outcome(
-    name: str, *, duration: int = 10, changes: list[StateChange] | None = None
+    name: str, *, duration: int = 10, changes: list[SceneChange] | None = None
 ) -> BeatOutcome:
     """为指定角色构造一条预置结果片段（「某人做了事。」）、持续时长与状态变更。"""
     return BeatOutcome(
@@ -149,29 +152,20 @@ class BeatScript:
     deliberations: tuple[DeliberationOutput, ...] = ()
     outcomes: tuple[BeatOutcome, ...] = ()
     narrative: str = ""
-    summary: str = "本拍摘要。"
     time_passed: int | None = None  # 缺省取 outcomes 最大时长，无动作则 5
-    changes: tuple[StateChange, ...] | None = None  # 缺省汇总 outcomes 的 changes
-    memory: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("甲", ("甲记了一笔。",)),
-        ("乙", ("乙记了一笔。",)),
-    )
+    changes: tuple[SceneChange, ...] | None = None  # 缺省汇总 outcomes 的 changes
+    lines: tuple[Speech, ...] = ()
     condense_count: int = 0
     director: DirectorOutput | None = None  # 缺省也预置一次空评估，避免维护阶段缺产
 
 
-_NARRATIVE_TAIL = "拍内的动静与对话继续展开，房间里的时间慢慢过去。"
-
-
 def _simulate_of(script: BeatScript) -> SimulateOutput:
-    """缺省正文串各结果片段并补足五百字下限；显式 narrative 优先。"""
+    """缺省正文串各结果片段；显式 narrative 优先。"""
     body = script.narrative or "".join(outcome.result for outcome in script.outcomes)
-    while len(body) < 500:
-        body += _NARRATIVE_TAIL
-    return SimulateOutput(narrative=body)
+    return SimulateOutput(narrative=body or "甲没有回答。")
 
 
-def _extract_of(script: BeatScript) -> ExtractOutput:
+def _decision_of(script: BeatScript) -> SceneDecision:
     """缺省时长取 outcomes 最大时长、变更汇总 outcomes 的 changes；显式字段优先。"""
     time_passed = script.time_passed
     if time_passed is None:
@@ -179,27 +173,17 @@ def _extract_of(script: BeatScript) -> ExtractOutput:
     changes = script.changes
     if changes is None:
         changes = tuple(change for outcome in script.outcomes for change in outcome.changes)
-    return ExtractOutput(time_passed_minutes=time_passed, changes=list(changes))
+    return SceneDecision(
+        lines=list(script.lines), time_passed_minutes=time_passed, changes=list(changes)
+    )
 
 
 def _enqueue_beat(fake: FakeLLM, script: BeatScript) -> None:
-    """按一个节拍的消费顺序入队：想法 → 叙事 → 审校∥提取 → 记忆 → 压缩 → 导演。
-
-    审校与提取并行发起（FakeLLM 按类型分桶，同拍桶序：审校先于提取）；本 helper
-    只预置 clean 判决，否决回路（重写→复审→重提取）由专项测试手工入队；维护两
-    阶段同样按类型分桶，同类型桶内顺序由 sorted 迭代钉死。
-    """
+    """按节拍预置宣言、裁决、叙事和维护结果。"""
     for deliberation in script.deliberations:
         fake.enqueue(deliberation)
     fake.enqueue(_simulate_of(script))
-    fake.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake.enqueue(_extract_of(script))
-    if script.memory:
-        fake.enqueue(
-            MemoryBatchOutput(
-                entries=[MemoryNotes(name=name, notes=list(notes)) for name, notes in script.memory]
-            )
-        )
+    fake.enqueue(_decision_of(script))
     for _ in range(script.condense_count):
         fake.enqueue(CondenseOutput(summary="早期摘要。"))
     fake.enqueue(script.director if script.director is not None else DirectorOutput())
@@ -255,10 +239,10 @@ def _crowd_world(world_config: WorldConfig) -> WorldConfig:
 
 
 # ---------------------------------------------------------------------------
-# 模拟管线节拍：宣言 → 叙事合成 → 提取落账 → narrative 事件
+# 模拟管线节拍：宣言 → 裁决 → 准入 → 正文 → narrative 事件
 # ---------------------------------------------------------------------------
 
-_SCENE_NARRATIVE = "乙擦净了桌面，丙把茶具归位，甲翻过一页书，房间里的时间安静地流过。" * 16
+_SCENE_NARRATIVE = "乙擦净了桌面，丙把茶具归位，甲翻过一页书。"
 
 
 def test_simulated_beat_consumes_pipeline_and_lands_narrative_event(
@@ -268,25 +252,15 @@ def test_simulated_beat_consumes_pipeline_and_lands_narrative_event(
     for intention in ("丙整理茶具。", "乙先擦桌子。", "甲继续看书。"):  # 码点序：丙、乙、甲
         fake_llm.enqueue(_deliberation(intention))
     fake_llm.enqueue(SimulateOutput(narrative=_SCENE_NARRATIVE))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=7))
-    fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name=name, notes=[f"{name}记了一笔。"]) for name in ("甲", "乙", "丙")
-            ]
-        )
-    )
+    fake_llm.enqueue(SceneDecision(lines=[], changes=[], time_passed_minutes=7))
     anyio.run(engine.run, 1)
 
-    # 节拍内消费顺序：想法×3 → 叙事 → 审校∥提取（同 task group，审校先发起）。
-    assert fake_llm.calls[:6] == [
+    assert fake_llm.calls[:5] == [
         DeliberationOutput,
         DeliberationOutput,
         DeliberationOutput,
+        SceneDecision,
         SimulateOutput,
-        ReviewVerdict,
-        ExtractOutput,
     ]
     # narrative 事件：世界口吻、在场宣言作意图、正文作结果、在场者全员收事件。
     events = [e for e in engine.events().recent(99) if e.kind == "narrative"]
@@ -294,17 +268,17 @@ def test_simulated_beat_consumes_pipeline_and_lands_narrative_event(
     event = events[0]
     assert (event.owner_name, event.location_id, event.step, event.start) == (None, "room", 1, 0)
     assert event.intention == "丙：丙整理茶具。；乙：乙先擦桌子。；甲：甲继续看书。"
-    assert "乙擦净了桌面" in event.result
+    assert "乙擦净了桌面" in (event.prose or "")
     assert event.influenced_names == ["丙", "乙", "甲"]  # 码点序在场者
-    # 提取时长统一推进全体宣言者：next_free = clock + time_passed。
+    # 裁决时长统一推进全体宣言者：next_free = clock + time_passed。
     state = engine.state()
     assert state.clock == 7
     for name in ("甲", "乙", "丙"):
         assert state.characters[name].next_free == 7
-    assert state.characters["甲"].memories  # narrative 事件是可感知事件，进记忆批次
+    assert state.characters["甲"].memories  # narrative 事件是可感知事件，进记忆
 
 
-def test_simulated_beat_applies_extracted_changes(
+def test_simulated_beat_applies_accepted_changes(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
     engine = Engine(world_config, fake_llm)
@@ -316,9 +290,8 @@ def test_simulated_beat_applies_extracted_changes(
                 _deliberation("甲的打算。"),
             ),  # 乙先
             changes=(
-                SetAttribute(subject="茶杯", attribute="内容物", value="空"),
+                SetAttribute(actor="甲", subject="茶杯", attribute="内容物", value="空"),
                 MoveSubject(subject="乙", to_location="hall"),
-                UpdateGoal(subject="甲", node="子甲", status="completed", note="当场做成"),
             ),
         ),
     )
@@ -327,19 +300,16 @@ def test_simulated_beat_applies_extracted_changes(
     state = engine.state()
     assert state.items["茶杯"].attributes["内容物"] == "空"
     assert state.characters["乙"].location_id == "hall"
-    # 叙事事件记发生地：乙虽被提取移走，事件仍落 room，原地者可感知。
+    # 叙事事件记发生地：乙虽被裁决移走，事件仍落 room，原地者可感知。
     event = next(e for e in engine.events().recent(99) if e.kind == "narrative")
     assert event.location_id == "room"
-    # 提取的目标推进走唯一准入门：子目标达成连带主线自动收口，里程碑成事件；
-    # 乙的立法必答随后落账（提取变更先结、立法铸造殿后）。
+    # 场景行动不会自动完成目标。乙的立项仍会产生里程碑。
     milestones = [e for e in engine.events().recent(99) if e.kind == "goal"]
     assert [(m.owner_name, m.goal_node) for m in milestones] == [
-        ("甲", "子甲"),
-        ("甲", "main"),
         ("乙", "台阶1"),
         ("乙", "台阶2"),
     ]
-    assert "子目标「子甲」已达成" in milestones[0].result
+    assert state.characters["甲"].goal_tree.subs[0].status == "active"
 
 
 def test_simulation_failure_aborts_run(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
@@ -347,12 +317,12 @@ def test_simulation_failure_aborts_run(world_config: WorldConfig, fake_llm: Fake
     # 只预置想法：叙事桶空 → 管线失败，整局立即终止，不再推进任何节拍。
     fake_llm.enqueue(_deliberation())  # 乙
     fake_llm.enqueue(_deliberation())  # 甲
-    with pytest.raises(EngineAbortedError, match="叙事者"):
+    with pytest.raises(EngineAbortedError, match="裁决者"):
         anyio.run(engine.run, 1)
 
     assert engine.state().step == 0
     assert len(engine.events()) == 0
-    assert fake_llm.calls.count(ExtractOutput) == 0  # 叙事失败后不再进入消费者阶段
+    assert fake_llm.calls.count(SceneDecision) == 1
 
 
 def test_zero_time_passed_still_advances_one_minute(
@@ -363,7 +333,7 @@ def test_zero_time_passed_still_advances_one_minute(
         fake_llm,
         BeatScript(
             deliberations=(_deliberation(), _deliberation()),
-            time_passed=0,  # 提取报零时长：仍须按最小步进前进，防同一边界重演
+            time_passed=0,  # 裁决报零时长：仍须按最小步进前进，防同一边界重演
         ),
     )
     anyio.run(engine.run, 1)
@@ -373,9 +343,7 @@ def test_zero_time_passed_still_advances_one_minute(
     assert engine.state().clock >= 1
 
 
-def test_narrative_event_replays_intentions_not_full_text(
-    world_config: WorldConfig, fake_llm: FakeLLM
-) -> None:
+def test_narrative_event_replays_outcome(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
     engine = Engine(world_config, fake_llm)
     _enqueue_beat(
         fake_llm,
@@ -385,8 +353,8 @@ def test_narrative_event_replays_intentions_not_full_text(
 
     event = next(e for e in engine.events().recent(99) if e.kind == "narrative")
     rendered = render_events([event], {"room": "房间"}, clip=80)
-    assert "做点什么" in rendered  # 提示词重放只给在场宣言（意图）
-    assert "乙做了事。" not in rendered  # 叙事正文不进重放，全文写入事件流
+    assert "做点什么" not in rendered
+    assert event.result in rendered
     # 感知缺省公开：同地点者可见，他处者不可见。
     assert event_visible_to(event, "甲", "room")
     assert not event_visible_to(event, "丙", "hall")
@@ -413,7 +381,7 @@ def test_beats_advance_clock_and_record_events(
             outcomes=(_outcome("乙", duration=5), _outcome("甲", duration=10)),
         ),
     )
-    # 第二拍边界 10：narrative 事件点名全员重想；时长改由提取统一给出。
+    # 第二拍边界 10：narrative 事件点名全员重想；时长改由裁决统一给出。
     _enqueue_beat(
         fake_llm,
         BeatScript(
@@ -426,7 +394,7 @@ def test_beats_advance_clock_and_record_events(
 
     state = engine.state()
     assert state.step == 2
-    assert state.clock == 15  # 拍1 覆盖 10 分钟（提取取最大时长）+ 拍2 覆盖 5 分钟
+    assert state.clock == 15  # 拍1 覆盖 10 分钟（裁决取最大时长）+ 拍2 覆盖 5 分钟
     narratives = [e for e in engine.events().recent(99) if e.kind == "narrative"]
     assert [e.step for e in narratives] == [1, 2]
     assert [e.start for e in narratives] == [0, 10]
@@ -440,28 +408,30 @@ def test_scene_simulation_is_scoped_to_one_location(
     three = _three_world(world_config)
     engine = Engine(three, fake_llm)
     # 想法消费序：hall 场景先发起（丙），room 场景按名字序（乙、甲）；随后每场景
-    # 一次叙事合成（hall 先于 room），提取紧随叙事。
+    # 一次叙事合成（hall 先于 room），裁决先于叙事。
     fake_llm.enqueue(_deliberation("丙去大厅巡视。"))  # 丙
     fake_llm.enqueue(_deliberation("乙在房间做事。"))  # 乙
     fake_llm.enqueue(_deliberation("甲在房间看书。"))  # 甲
-    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
-    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
+    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。"))
     fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name=name, notes=[f"{name}记了一笔。"]) for name in ("甲", "乙", "丙")
-            ]
+        SceneDecision(
+            lines=[Speech(speaker="丙", text="丙在大厅里巡视了一圈，脚步声在高顶下回荡。")],
+            changes=[],
+            time_passed_minutes=5,
+        )
+    )
+    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。"))
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[Speech(speaker="乙", text="乙在房间做事，甲在旁边看书，两人没有说话。")],
+            changes=[],
+            time_passed_minutes=5,
         )
     )
     anyio.run(engine.run, 1)
 
     assert fake_llm.calls.count(SimulateOutput) == 2
-    assert fake_llm.calls.count(ReviewVerdict) == 2  # 每场景一次审校，随叙事并行发起
-    simulations = _prompt_texts(fake_llm, SimulateOutput)
+    simulations = _prompt_texts(fake_llm, SceneDecision)
     hall_text, room_text = simulations
     assert "丙：丙去大厅巡视。" in hall_text
     assert "乙：乙在房间做事。" not in hall_text  # 场景隔离：大厅叙事看不到房间宣言
@@ -482,16 +452,20 @@ def test_scene_simulation_failure_aborts_whole_run(
     for intention in ("丙去大厅巡视。", "乙在房间做事。", "甲在房间看书。"):
         fake_llm.enqueue(_deliberation(intention))
     # hall 场景先叙事（地点 id 序）：只预置它的管线响应；room 场景叙事桶空 → 失败即终止整局。
-    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
-    fake_llm.enqueue(MemoryBatchOutput(entries=[MemoryNotes(name="丙", notes=["丙记了一笔。"])]))
+    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。"))
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[Speech(speaker="丙", text="丙在大厅里巡视了一圈，脚步声在高顶下回荡。")],
+            changes=[],
+            time_passed_minutes=5,
+        )
+    )
 
-    with pytest.raises(EngineAbortedError, match="叙事者"):
+    with pytest.raises(EngineAbortedError, match="裁决者"):
         anyio.run(engine.run, 1)
 
     assert engine.state().step == 0  # 未完成的整拍不落定
-    assert fake_llm.calls.count(ExtractOutput) == 1  # room 未进入消费者阶段
+    assert fake_llm.calls.count(SceneDecision) == 2
 
 
 def test_memory_prompts_exclude_other_location_events(
@@ -502,34 +476,33 @@ def test_memory_prompts_exclude_other_location_events(
     fake_llm.enqueue(_deliberation("丙去大厅巡视。"))
     fake_llm.enqueue(_deliberation("乙在房间做事。"))
     fake_llm.enqueue(_deliberation("甲在房间看书。"))
-    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
-    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
+    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。"))
     fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name=name, notes=[f"{name}记了一笔。"]) for name in ("甲", "乙", "丙")
-            ]
+        SceneDecision(
+            lines=[Speech(speaker="丙", text="丙在大厅里巡视了一圈，脚步声在高顶下回荡。")],
+            changes=[],
+            time_passed_minutes=5,
+        )
+    )
+    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。"))
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[Speech(speaker="乙", text="乙在房间做事，甲在旁边看书，两人没有说话。")],
+            changes=[],
+            time_passed_minutes=5,
         )
     )
     anyio.run(engine.run, 1)
 
-    # 一节拍一批记忆调用：感知隔离在提示词内按感知者分区块呈现；叙事事件
-    # 重放只给在场宣言，跨场景宣言互不串场。
-    assert fake_llm.calls.count(MemoryBatchOutput) == 1
-    batch_text = _prompt_texts(fake_llm, MemoryBatchOutput)[0]
+    # 记忆按感知者分区，只引用本场景的实际结果。
     sections = {
-        block.splitlines()[0]: "\n".join(block.splitlines()[1:])
-        for block in batch_text.split("#### ")[1:]
+        n: "\n".join(m.text for m in c.memories) for n, c in engine.state().characters.items()
     }
     assert set(sections) == {"甲", "乙", "丙"}
-    assert "丙：丙去大厅巡视。" in sections["丙"]
-    assert "乙：乙在房间做事。" not in sections["丙"]  # 丙的区块不含 room 事件
-    assert "乙：乙在房间做事。" in sections["甲"]
-    assert "丙：丙去大厅巡视。" not in sections["甲"]  # 甲的区块不含 hall 事件
+    assert "丙在大厅里巡视了一圈" in sections["丙"]
+    assert "乙在房间做事，甲在旁边看书" not in sections["丙"]  # 丙的区块不含 room 事件
+    assert "乙在房间做事，甲在旁边看书" in sections["甲"]
+    assert "丙在大厅里巡视了一圈" not in sections["甲"]  # 甲的区块不含 hall 事件
     assert engine.state().characters["丙"].memories  # 丙只从自己的可感知事件生成记忆
 
 
@@ -592,17 +565,20 @@ def test_loud_without_adjacency_never_crosses_scenes(
     fake_llm.enqueue(_deliberation("丙去大厅巡视。"))
     fake_llm.enqueue(_deliberation("乙在房间做事。"))
     fake_llm.enqueue(_deliberation("甲在房间看书。"))
-    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
-    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
+    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。"))
     fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name=name, notes=[f"{name}记了一笔。"]) for name in ("甲", "乙", "丙")
-            ]
+        SceneDecision(
+            lines=[Speech(speaker="丙", text="丙在大厅里巡视了一圈，脚步声在高顶下回荡。")],
+            changes=[],
+            time_passed_minutes=5,
+        )
+    )
+    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。"))
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[Speech(speaker="乙", text="乙在房间做事，甲在旁边看书，两人没有说话。")],
+            changes=[],
+            time_passed_minutes=5,
         )
     )
     anyio.run(engine.run, 1)
@@ -610,10 +586,8 @@ def test_loud_without_adjacency_never_crosses_scenes(
     # loud 只是必要条件：没有邻接声明，巨响对房间人仍不可见。
     for text in _prompt_texts(fake_llm, DeliberationOutput)[1:]:  # 乙、甲的房间想法
         assert "玻璃碎了一地。" not in text
-    batch_text = _prompt_texts(fake_llm, MemoryBatchOutput)[0]
     sections = {
-        block.splitlines()[0]: "\n".join(block.splitlines()[1:])
-        for block in batch_text.split("#### ")[1:]
+        n: "\n".join(m.text for m in c.memories) for n, c in engine.state().characters.items()
     }
     assert "玻璃碎了一地。" not in sections["甲"]
 
@@ -627,7 +601,7 @@ def test_memories_anchor_at_beat_time_not_advanced_clock(
         BeatScript(
             deliberations=(_deliberation(), _deliberation()),
             outcomes=(_outcome("乙", duration=10), _outcome("甲", duration=600)),
-            time_passed=10,  # 提取只报 10 分钟：拍尾时钟不越过叙事覆盖的时长
+            time_passed=10,  # 裁决只报 10 分钟：拍尾时钟不越过叙事覆盖的时长
         ),
     )
     anyio.run(engine.run, 1)
@@ -637,10 +611,10 @@ def test_memories_anchor_at_beat_time_not_advanced_clock(
         assert all(m.t == 0 for m in engine.state().characters[name].memories)
 
 
-def test_extracted_move_keeps_event_at_origin_scene(
+def test_accepted_move_keeps_event_at_origin_scene(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
-    """提取的移动仍只把叙事落在原场景；场景描述由提取经准入门改写。"""
+    """裁决的移动仍只把叙事落在原场景；场景描述由裁决经准入门改写。"""
     engine = Engine(world_config, fake_llm)
     _enqueue_beat(
         fake_llm,
@@ -648,18 +622,20 @@ def test_extracted_move_keeps_event_at_origin_scene(
             deliberations=(_deliberation("乙的打算。"), _deliberation("甲的打算。")),
             changes=(
                 MoveSubject(subject="乙", to_location="hall"),
-                SetAttribute(subject="room", attribute="description", value="桌面擦净了。"),
+                SetAttribute(
+                    actor="甲", subject="room", attribute="description", value="桌面擦净了。"
+                ),
             ),
         ),
     )
     anyio.run(engine.run, 1)
 
-    # 叙事事件记发生地：乙虽被提取移走，事件仍落 room，拍首在场者全收。
+    # 叙事事件记发生地：乙虽被裁决移走，事件仍落 room，拍首在场者全收。
     event = next(e for e in engine.events().recent(99) if e.kind == "narrative")
     assert event.location_id == "room"
     assert "乙" in event.influenced_names
     assert engine.state().characters["乙"].location_id == "hall"  # 状态是移动后
-    # 场景描述改写走唯一准入门：只有被提取点名的地点变，别的保持原描述。
+    # 场景描述改写走唯一准入门：只有被裁决点名的地点变，别的保持原描述。
     assert engine.state().locations["room"].description == "桌面擦净了。"
     assert engine.state().locations["hall"].description == "一个开阔的大厅。"
 
@@ -674,21 +650,24 @@ def test_long_time_passed_characters_drop_out_of_the_loop(
         ),
         Applied,
     )
-    # 第一拍两场景并行：hall 短拍（10 分钟），room 长拍（提取报 600，钳制到 120）。
+    # 第一拍两场景并行：hall 短拍（10 分钟），room 长拍（裁决报 600，钳制到 120）。
     fake_llm.enqueue(_deliberation("丙巡视大厅。"))  # hall 先
     fake_llm.enqueue(_deliberation("乙在房间做事。"))
     fake_llm.enqueue(_deliberation("甲在房间看书。"))
-    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=10))
-    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。" * 25))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=600))
+    fake_llm.enqueue(SimulateOutput(narrative="丙在大厅里巡视了一圈，脚步声在高顶下回荡。"))
     fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name=name, notes=[f"{name}记了一笔。"]) for name in ("甲", "乙", "丙")
-            ]
+        SceneDecision(
+            lines=[Speech(speaker="丙", text="丙在大厅里巡视了一圈，脚步声在高顶下回荡。")],
+            changes=[],
+            time_passed_minutes=10,
+        )
+    )
+    fake_llm.enqueue(SimulateOutput(narrative="乙在房间做事，甲在旁边看书，两人没有说话。"))
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[Speech(speaker="乙", text="乙在房间做事，甲在旁边看书，两人没有说话。")],
+            changes=[],
+            time_passed_minutes=600,
         )
     )
     # 第二拍边界 10：只有丙就绪（甲乙 next_free=120 退出循环），hall 独享整拍。
@@ -697,7 +676,6 @@ def test_long_time_passed_characters_drop_out_of_the_loop(
         BeatScript(
             deliberations=(_deliberation("丙继续巡视。"),),
             time_passed=10,
-            memory=(("丙", ("丙又记了一笔。",)),),
             director=DirectorOutput(tension=10),
         ),
     )
@@ -706,7 +684,7 @@ def test_long_time_passed_characters_drop_out_of_the_loop(
     step_two = [e for e in engine.events().recent(99) if e.step == 2]
     assert {e.location_id for e in step_two} == {"hall"}  # 房间整拍缺席
     assert engine.state().clock == 20  # 时钟只随丙推进（10 + 10）
-    assert engine.state().characters["甲"].next_free == 120  # 提取报 600 被钳到上限
+    assert engine.state().characters["甲"].next_free == 120  # 裁决报 600 被钳到上限
     assert engine.state().characters["乙"].next_free == 120
     assert fake_llm.calls.count(DeliberationOutput) == 4  # 第二拍只有丙重想
 
@@ -716,14 +694,14 @@ def test_long_time_passed_characters_drop_out_of_the_loop(
 # ---------------------------------------------------------------------------
 
 
-def test_goal_tree_settlement_from_extraction_and_director(
+def test_director_cannot_complete_main_with_unrelated_quote(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
     every_beat = world_config.model_copy(
         update={"director": DirectorSettings(every=1, act_above=70)}
     )
     engine = Engine(every_beat, fake_llm)
-    # 首拍：乙立新主线；次拍：甲改主线进度并拆新分支，导演随后覆盖评分。
+    # 第二拍导演试图引用一句无关台词完成主线。
     _enqueue_beat(
         fake_llm,
         BeatScript(
@@ -732,7 +710,6 @@ def test_goal_tree_settlement_from_extraction_and_director(
                 _outcome(
                     "乙",
                     duration=5,
-                    changes=[SetMainline(subject="乙", main=MainGoal(text="乙的新主线"))],
                 ),
                 _outcome("甲", duration=5),
             ),
@@ -748,14 +725,15 @@ def test_goal_tree_settlement_from_extraction_and_director(
                 _outcome(
                     "甲",
                     duration=5,
-                    changes=[
-                        UpdateGoal(subject="甲", node="main", note="推进过半"),
-                        AddSubGoal(subject="甲", sub=SubGoal(id="新分支", text="做新分支。")),
-                    ],
                 ),
             ),
+            lines=(Speech(speaker="甲", text="我喝茶。", act="commit", topic="问卷"),),
             director=DirectorOutput(
-                progress=[GoalProgress(name="甲", node="main", note="达成", status="completed")],
+                progress=[
+                    GoalProgress(
+                        name="甲", node="main", note="达成", evidence="我喝茶。", status="completed"
+                    )
+                ],
                 tension=40,
             ),
         ),
@@ -763,12 +741,12 @@ def test_goal_tree_settlement_from_extraction_and_director(
     anyio.run(engine.run, 2)
 
     jia = engine.state().characters["甲"].goal_tree
-    assert jia.main.note == "达成"  # 导演后写覆盖提取先写
-    assert jia.main.status == "completed"
-    assert [sub.id for sub in jia.subs] == ["子甲", "新分支"]  # 初始子目标 + 提取立项
+    assert not jia.main.note
+    assert jia.main.status == "active"
+    assert [sub.id for sub in jia.subs] == ["子甲"]
     yi = engine.state().characters["乙"]
-    assert yi.goal_tree.main.text == "乙的新主线"
-    assert yi.goal_history[0].main.text == "目标乙"  # 旧主线整树归档
+    assert yi.goal_tree.main.text == "目标乙"
+    assert not yi.goal_history
 
 
 def test_subgoal_settlement_unblocks_next_subgoal(
@@ -777,7 +755,11 @@ def test_subgoal_settlement_unblocks_next_subgoal(
     tree = GoalTree(
         main=MainGoal(text="目标甲"),
         subs=[
-            SubGoal(id="子甲", text="甲的子目标。"),
+            SubGoal(
+                id="子甲",
+                text="甲的子目标。",
+                check=SpeechCheck(speaker="甲", audience="乙", act="commit", terms=["同意"]),
+            ),
             SubGoal(id="后手", text="后续步骤。", requires=["子甲"]),
         ],
     )
@@ -801,15 +783,18 @@ def test_subgoal_settlement_unblocks_next_subgoal(
     _enqueue_beat(
         fake_llm,
         BeatScript(
+            lines=(Speech(speaker="甲", text="我同意。", act="commit", topic="问卷"),),
+            director=DirectorOutput(
+                progress=[
+                    GoalProgress(name="甲", node="子甲", status="completed", evidence="我同意。")
+                ]
+            ),
             deliberations=(_deliberation(horizon=15), _deliberation(horizon=10)),  # 乙、甲
             outcomes=(
                 _outcome("乙", duration=5),
                 _outcome(
                     "甲",
                     duration=5,
-                    changes=[
-                        UpdateGoal(subject="甲", node="子甲", status="completed", note="达成")
-                    ],
                 ),
             ),
         ),
@@ -838,7 +823,7 @@ def test_subgoal_settlement_unblocks_next_subgoal(
     assert "后手：后续步骤。（可推进）" in jia_prompts[1]  # 了结后：下一子目标就绪
 
 
-def test_goal_milestones_are_events_from_extraction_and_director(
+def test_director_cannot_repeat_automatic_milestones(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
     every_beat = world_config.model_copy(
@@ -853,7 +838,6 @@ def test_goal_milestones_are_events_from_extraction_and_director(
                 _outcome(
                     "乙",
                     duration=10,
-                    changes=[SetMainline(subject="乙", main=MainGoal(text="乙的新主线"))],
                 ),
                 _outcome("甲", duration=10),
             ),
@@ -869,16 +853,13 @@ def test_goal_milestones_are_events_from_extraction_and_director(
                 _outcome(
                     "甲",
                     duration=10,
-                    changes=[
-                        UpdateGoal(subject="甲", node="子甲", status="completed", note="当场做成")
-                    ],
                 ),
             ),
+            lines=(Speech(speaker="甲", text="我同意。", act="commit", topic="问卷"),),
             director=DirectorOutput(
                 progress=[
-                    GoalProgress(name="甲", node="main", note="第1拍甲做成事", status="completed")
-                ],
-                tension=20,
+                    GoalProgress(name="甲", node="子甲", status="completed", evidence="我同意。")
+                ]
             ),
         ),
     )
@@ -886,22 +867,26 @@ def test_goal_milestones_are_events_from_extraction_and_director(
 
     milestones = [e for e in engine.events().recent(99) if e.kind == "goal"]
     assert [(e.owner_name, e.goal_node) for e in milestones] == [
-        ("乙", "main"),
         ("乙", "台阶1"),
         ("乙", "台阶2"),
         ("甲", "子甲"),
         ("甲", "main"),
     ]
     assert all(e.visibility == "private" for e in milestones)
-    assert "立下新主线「乙的新主线」" in milestones[0].result
-    assert "子目标「子甲」已达成" in milestones[3].result
-    assert "主线「目标甲」已达成" in milestones[4].result
+    assert "子目标「子甲」已达成" in milestones[2].result
+    assert "主线「目标甲」已达成" in milestones[3].result
 
 
 def test_auto_close_mints_mainline_milestone(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
     closed_tree = GoalTree(
         main=MainGoal(text="目标甲", close_on_subgoals=True),
-        subs=[SubGoal(id="子甲", text="甲的子目标。")],
+        subs=[
+            SubGoal(
+                id="子甲",
+                text="甲的子目标。",
+                check=SpeechCheck(speaker="甲", audience="乙", act="commit", terms=["同意"]),
+            )
+        ],
     )
     closed = world_config.model_copy(
         update={
@@ -921,13 +906,18 @@ def test_auto_close_mints_mainline_milestone(world_config: WorldConfig, fake_llm
     _enqueue_beat(
         fake_llm,
         BeatScript(
+            lines=(Speech(speaker="甲", text="我同意。", act="commit", topic="问卷"),),
+            director=DirectorOutput(
+                progress=[
+                    GoalProgress(name="甲", node="子甲", status="completed", evidence="我同意。")
+                ]
+            ),
             deliberations=(_deliberation(), _deliberation()),
             outcomes=(
                 _outcome("乙", duration=5),
                 _outcome(
                     "甲",
                     duration=5,
-                    changes=[UpdateGoal(subject="甲", node="子甲", status="completed")],
                 ),
             ),
         ),
@@ -1007,16 +997,20 @@ def test_exhausted_mainline_reaches_pending_section(
     _enqueue_beat(
         fake_llm,
         BeatScript(
+            lines=(Speech(speaker="甲", text="我同意。", act="commit", topic="问卷"),),
+            director=DirectorOutput(
+                progress=[
+                    GoalProgress(name="甲", node="子甲", status="completed", evidence="我同意。")
+                ]
+            ),
             deliberations=(_deliberation(), _deliberation()),
             outcomes=(
                 _outcome("乙", duration=5),
                 _outcome(
                     "甲",
                     duration=5,
-                    changes=[UpdateGoal(subject="甲", node="子甲", status="completed")],
                 ),
             ),
-            director=DirectorOutput(tension=10),
         ),
     )
     _enqueue_beat(
@@ -1118,33 +1112,6 @@ def test_exhausted_main_suspended_after_grace_rounds(world_config: WorldConfig) 
 # ---------------------------------------------------------------------------
 # 政策与动态编制
 # ---------------------------------------------------------------------------
-
-
-def test_extracted_character_spawn_always_rejected(
-    world_config: WorldConfig, fake_llm: FakeLLM, caplog: pytest.LogCaptureFixture
-) -> None:
-    """封闭世界：名册对模型封闭，提取源造角色一律被拒——新角色只经玩家与引擎 API。"""
-    engine = Engine(world_config, fake_llm)
-    spawn = SpawnCharacter(
-        card=CharacterCard(name="路人", persona="路过的人。"),
-        location="room",
-        mainline="赶路回家",
-    )
-    _enqueue_beat(
-        fake_llm,
-        BeatScript(
-            deliberations=(_deliberation(), _deliberation()),
-            outcomes=(
-                _outcome("乙", duration=5, changes=[spawn]),
-                _outcome("甲", duration=5),
-            ),
-        ),
-    )
-    caplog.set_level(logging.WARNING, logger="world_engine")
-    anyio.run(engine.run, 1)
-
-    assert "路人" not in engine.state().characters
-    assert any("政策禁止" in record.message for record in caplog.records)
 
 
 def test_engine_dynamic_roster_api(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
@@ -1275,7 +1242,7 @@ def test_pinned_character_survives_retirement(world_config: WorldConfig, fake_ll
     assert engine.state().characters["丙"].retirable is True  # 动态入场过客可退
 
 
-def test_full_roster_jams_caps_with_escalating_warning(
+def test_full_scripted_roster_is_normal(
     world_config: WorldConfig, fake_llm: FakeLLM, caplog: pytest.LogCaptureFixture
 ) -> None:
     capped = world_config.model_copy(
@@ -1301,7 +1268,7 @@ def test_full_roster_jams_caps_with_escalating_warning(
     anyio.run(engine.run, 2)
 
     assert len(engine.state().characters) == 2
-    assert any("上限堵塞第 1 轮" in record.message for record in caplog.records)
+    assert not any("上限堵塞第 1 轮" in record.message for record in caplog.records)
 
 
 def test_player_intention_skips_deliberation(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
@@ -1321,7 +1288,7 @@ def test_player_intention_skips_deliberation(world_config: WorldConfig, fake_llm
     assert fake_llm.calls.count(DeliberationOutput) == 1
     events = [e for e in engine.events().recent(99) if e.kind == "narrative"]
     assert len(events) == 1
-    simulations = _prompt_texts(fake_llm, SimulateOutput)
+    simulations = _prompt_texts(fake_llm, SceneDecision)
     assert "甲：玩家注入的意图。" in simulations[0]  # 注入意图直达叙事合成的宣言区
 
 
@@ -1403,7 +1370,7 @@ def test_in_world_screenplay_terms_do_not_trigger_retry(
 # ---------------------------------------------------------------------------
 
 
-def test_speech_intent_reaches_narrator_prompt(
+def test_speech_intent_reaches_decision_prompt(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
     """台词意图全链接通：DeliberationOutput.speech → 宣言 → 意图束 → 叙事提示词。"""
@@ -1420,7 +1387,7 @@ def test_speech_intent_reaches_narrator_prompt(
     )
     anyio.run(engine.run, 1)
 
-    simulate_text = _prompt_texts(fake_llm, SimulateOutput)[0]
+    simulate_text = _prompt_texts(fake_llm, SceneDecision)[0]
     assert "- 甲：甲开口求证。（想说的台词：「昨晚的信是你拿的吗？」）" in simulate_text
     assert "- 乙：乙先擦桌子。" in simulate_text
 
@@ -1567,7 +1534,7 @@ def test_director_correction_reaches_next_deliberation_prompt(
     # 拍2 甲（码点序乙先甲后）的想法提示词带上导演指令。
     second = _prompt_texts(fake_llm, DeliberationOutput)[3]
     assert "### 纠偏（导演指令）" in second
-    assert "翻查台账，确认手稿去向。" in second
+    assert "翻查台账，确认手稿去向。" not in second
     assert engine.state().characters["甲"].directive is None  # 一次性：消费即清
 
 
@@ -1661,12 +1628,13 @@ def test_memory_failure_aborts_run_after_persisting_beat(
 ) -> None:
     store = _make_store(tmp_path)
     engine = Engine(world_config, fake_llm, store)
+
+    _ = append_notes(engine.state().characters["甲"], ["旧事。"] * 40, engine.state().clock)
     _enqueue_beat(
         fake_llm,
         BeatScript(
             deliberations=(_deliberation(), _deliberation()),
             outcomes=(_outcome("乙", duration=5), _outcome("甲", duration=5)),
-            memory=(),  # 不预置记忆响应 → 维护阶段失败
             director=DirectorOutput(tension=10),
         ),
     )
@@ -1684,9 +1652,9 @@ def test_memory_failure_aborts_run_after_persisting_beat(
     assert failure["stage"] == "记忆官"
     detail = failure["detail"]
     assert isinstance(detail, str)
-    assert "记忆批次失败" in detail
-    assert not engine.state().characters["甲"].memories
-    assert not engine.state().characters["乙"].memories
+    assert "记忆压缩失败" in detail
+    assert engine.state().characters["甲"].memories
+    assert engine.state().characters["乙"].memories
 
 
 # ---------------------------------------------------------------------------
@@ -1729,7 +1697,6 @@ def test_subgoal_mandate_mints_steps_and_collision_skips(
 ) -> None:
     engine = Engine(world_config, fake_llm)
     caplog.set_level(logging.WARNING, logger="world_engine")
-    extractor_first = AddSubGoal(subject="乙", sub=SubGoal(id="台阶1", text="提取抢先立项的台阶。"))
     _enqueue_beat(
         fake_llm,
         BeatScript(
@@ -1737,18 +1704,17 @@ def test_subgoal_mandate_mints_steps_and_collision_skips(
                 _deliberation("乙拆解台阶。", subgoals=("先问清来意。", "再谈交换条件。")),
                 _deliberation("甲照常。"),
             ),
-            changes=(extractor_first,),  # 提取先落台阶1：立法的台阶1 撞车被拒
         ),
     )
     anyio.run(engine.run, 1)
 
-    # 无子目标的树首拆落账：台阶1 归提取先立，台阶2 归立法铸造；撞车即跳过并告警。
+    # 立项只来自角色本人的宣言。
     yi_tree = engine.state().characters["乙"].goal_tree
     assert [(sub.id, sub.text) for sub in yi_tree.subs] == [
-        ("台阶1", "提取抢先立项的台阶。"),
+        ("台阶1", "先问清来意。"),
         ("台阶2", "再谈交换条件。"),
     ]
-    assert any("子目标 id 已存在：台阶1" in record.message for record in caplog.records)
+    assert not any("子目标 id 已存在：台阶1" in record.message for record in caplog.records)
     # 甲的树已有子目标：不强制、不铸造。
     assert [sub.id for sub in engine.state().characters["甲"].goal_tree.subs] == ["子甲"]
 
@@ -1762,7 +1728,7 @@ def test_time_passed_over_cap_clamped_with_warning(
         fake_llm,
         BeatScript(
             deliberations=(_deliberation(), _deliberation()),
-            time_passed=999,  # 提取虚报长时段：机械闸截断到 120
+            time_passed=999,  # 裁决虚报长时段：机械闸截断到 120
         ),
     )
     anyio.run(engine.run, 1)
@@ -1770,48 +1736,44 @@ def test_time_passed_over_cap_clamped_with_warning(
     assert engine.state().clock == 120
     for name in ("甲", "乙"):
         assert engine.state().characters[name].next_free == 120
-    assert any("提取时长超界截断" in record.message for record in caplog.records)
+    assert any("裁决时长超界截断" in record.message for record in caplog.records)
 
 
-def test_review_veto_beat_lands_clean_narrative_event(
+def test_invalid_speaker_revised_before_rendering(
     world_config: WorldConfig, fake_llm: FakeLLM
 ) -> None:
     engine = Engine(world_config, fake_llm)
-    dirty = "服务员端着水壶过来给两人续水，甲与乙各自道谢。" * 25
-    clean = "甲与乙对坐无言，各自拢着茶杯出神，谁也没有先开口。" * 25
+    dirty = "服务员端着水壶过来给两人续水，甲与乙各自道谢。"
+    clean = "甲与乙对坐无言，各自拢着茶杯出神，谁也没有先开口。"
     fake_llm.enqueue(_deliberation("乙做事。"))
     fake_llm.enqueue(_deliberation("甲做事。"))
-    fake_llm.enqueue(SimulateOutput(narrative=dirty))
-    fake_llm.enqueue(ReviewVerdict(clean=False, violations=["服务员端着水壶：名单外人物"]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))  # 乐观提取：消费后被弃
-    fake_llm.enqueue(SimulateOutput(narrative=clean))
-    fake_llm.enqueue(ReviewVerdict(clean=True, violations=[]))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=3))
     fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[MemoryNotes(name=name, notes=[f"{name}记了一笔。"]) for name in ("甲", "乙")]
+        SceneDecision(
+            time_passed_minutes=12,
+            lines=[Speech(speaker="服务员", text=dirty)],
+            changes=[MoveSubject(subject="乙", to_location="hall")],
         )
     )
+    fake_llm.enqueue(SimulateOutput(narrative=clean))
+    fake_llm.enqueue(SceneDecision(lines=[], changes=[], time_passed_minutes=3))
     anyio.run(engine.run, 1)
 
-    # 最终事件干净：叙事全文是重写稿，时长来自重提取。
+    # 最终事件干净：叙事全文是重写稿，时长来自修订后的裁决。
     event = next(e for e in engine.events().recent(99) if e.kind == "narrative")
-    assert event.result == clean
+    assert event.prose == clean
+    assert engine.state().characters["乙"].location_id == "room"
     assert "服务员" not in event.result
     assert engine.state().clock == 3
-    assert fake_llm.calls.count(ExtractOutput) == 2  # 乐观提取＋重提取都消费了
-    assert fake_llm.calls.count(ReviewVerdict) == 2  # 初审＋机械复审
+    assert fake_llm.calls.count(SceneDecision) == 2  # 初稿与重写稿各核对一次
 
 
-def test_review_call_failure_aborts_run(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
-    """审校调用失败直接终止本局，不再进入重写回路。"""
+def test_render_call_failure_aborts_run(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
+    """正文渲染失败时撤销整拍。"""
     engine = Engine(world_config, fake_llm)
     fake_llm.enqueue(_deliberation("乙做事。"))
     fake_llm.enqueue(_deliberation("甲做事。"))
-    fake_llm.enqueue(SimulateOutput(narrative="甲与乙对坐喝茶，各自出神。" * 50))
-    fake_llm.enqueue(ExtractOutput(time_passed_minutes=5))
-    # 审校桶与重写桶皆空＝调用失败。
-    with pytest.raises(EngineAbortedError, match="审校官"):
+    fake_llm.enqueue(SceneDecision(lines=[], changes=[], time_passed_minutes=1))
+    with pytest.raises(EngineAbortedError, match="叙事者"):
         anyio.run(engine.run, 1)
 
     assert fake_llm.calls.count(SimulateOutput) == 1  # 无重写调用
@@ -1989,12 +1951,13 @@ def test_persist_writes_state_and_events(
     assert (root / "world.json").exists()
     assert any(event.kind == "narrative" for event in store.load_events())
 
-    # resume 续跑：第二拍存续携带零想法调用，事件流继续追加。
+    # resume 续跑：同连续运行一样，收到上一拍事件的角色重新思考，事件流继续追加。
     first_count = len(store.load_events())
     resumed = Engine.resume(world_config, fake_llm, RunStore.open(tmp_path, "run1"))
     _enqueue_beat(
         fake_llm,
         BeatScript(
+            deliberations=(_deliberation("乙开始收拾。"), _deliberation("甲取杯子。")),
             outcomes=(_outcome("乙", duration=5), _outcome("甲", duration=5)),
             director=DirectorOutput(tension=10),
         ),
@@ -2002,6 +1965,7 @@ def test_persist_writes_state_and_events(
     anyio.run(resumed.run, 1)
 
     assert len(store.load_events()) > first_count
+    assert "甲取杯子。" in _prompt_texts(fake_llm, SceneDecision)[-1]
 
 
 def test_run_stops_when_after_step_returns_quit(
@@ -2059,33 +2023,6 @@ def test_forever_runs_until_quit_callback(world_config: WorldConfig, fake_llm: F
     assert engine.state().step == 2
 
 
-def test_extracted_spawn_location_always_rejected(
-    world_config: WorldConfig, fake_llm: FakeLLM, caplog: pytest.LogCaptureFixture
-) -> None:
-    """封闭世界：地图对模型封闭，提取源开辟地点一律被拒——上限再宽也一样。"""
-    open_policy = world_config.model_copy(
-        update={
-            "dynamics": DynamicsSettings(
-                max_characters=None, max_locations=4, max_items=None, item_lifecycle=True
-            )
-        }
-    )
-    engine = Engine(open_policy, fake_llm)
-    spawn = SpawnLocation(card=LocationCard(id="repair", name="修理铺", description="台面与烙铁。"))
-    _enqueue_beat(
-        fake_llm,
-        BeatScript(
-            deliberations=(_deliberation(), _deliberation()),
-            outcomes=(_outcome("乙", duration=6, changes=[spawn]),),
-        ),
-    )
-    caplog.set_level(logging.WARNING, logger="world_engine")
-    anyio.run(engine.run, 1)
-
-    assert "repair" not in engine.state().locations
-    assert any("政策禁止" in record.message for record in caplog.records)
-
-
 # ---------------------------------------------------------------------------
 # 传播级：loud 事件对邻接场景的透传
 # ---------------------------------------------------------------------------
@@ -2110,14 +2047,6 @@ def test_timer_before_all_characters_fires_in_empty_beat(
         state.characters[name].next_free = Minutes(30)  # 无人就绪：世界只剩定时器在走
     _schedule(
         state, ScheduleEvent(at=5, text="窗外雷声炸开。", location_id="room", propagation="loud")
-    )
-    fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name="甲", notes=["甲听见雷声。"]),
-                MemoryNotes(name="乙", notes=["乙听见雷声。"]),
-            ]
-        )
     )
     anyio.run(engine.advance)
 
@@ -2167,6 +2096,11 @@ def test_timer_fires_in_same_beat_as_ready_characters(
     assert not state.timers
     beat2 = [e for e in engine.events().recent(99) if e.step == 2]
     assert [e.kind for e in beat2] == ["environment", "narrative"]  # 定时器先落账
+    first, second = _prompt_texts(fake_llm, SceneDecision)
+    assert "挂钟敲了五下。" not in first
+    assert "挂钟敲了五下。" in second
+    assert "乙做了事。甲做了事。" not in second
+    assert "无人公开发言" in second
     assert beat2[0].result == "挂钟敲了五下。"
     assert beat2[0].start == 5
     assert beat2[1].owner_name is None  # 叙事事件是世界口吻
@@ -2229,14 +2163,6 @@ def test_same_minute_timers_fire_in_schedule_order(
         state.characters[name].next_free = Minutes(30)
     _schedule(state, ScheduleEvent(at=5, text="先排的闹铃。", location_id="room"))
     _schedule(state, ScheduleEvent(at=5, text="后排的闹铃。", location_id="hall"))
-    fake_llm.enqueue(
-        MemoryBatchOutput(
-            entries=[
-                MemoryNotes(name="甲", notes=["甲听见铃声。"]),
-                MemoryNotes(name="乙", notes=["乙听见铃声。"]),
-            ]
-        )
-    )
     anyio.run(engine.advance)
 
     fired = [e for e in engine.events().recent(99) if e.kind == "environment"]
@@ -2288,6 +2214,7 @@ def test_timer_survives_resume_roundtrip(
     _enqueue_beat(
         fake_llm,
         BeatScript(
+            deliberations=(_deliberation("乙继续倒茶。"), _deliberation("甲继续读书。")),
             outcomes=(_outcome("乙", duration=5), _outcome("甲", duration=5)),
             director=DirectorOutput(tension=10),
         ),
@@ -2346,7 +2273,7 @@ def _wait_deliberation(
         horizon_minutes=15,
         targets=[],
         wait=WaitSpec(kind=kind, location=location, subject=subject, until_offset=offset),
-        new_subgoals=list(_CANNED_SUBGOALS),
+        new_subgoals=_checks(_CANNED_SUBGOALS),
     )
 
 
@@ -2477,7 +2404,6 @@ def test_non_matching_event_elsewhere_keeps_waiter_suspended(
         BeatScript(
             deliberations=(_deliberation("丙自顾自做事。"),),
             outcomes=(_outcome("丙", duration=5),),
-            memory=(("丙", ("丙记了一笔。",)),),
         ),
     )
     anyio.run(engine.advance)
@@ -2486,7 +2412,7 @@ def test_non_matching_event_elsewhere_keeps_waiter_suspended(
     assert jia.waiting is not None
     assert jia.next_free == 240  # 挂起边界纹丝不动
     assert fake_llm.calls.count(DeliberationOutput) == 1
-    simulations = _prompt_texts(fake_llm, SimulateOutput)
+    simulations = _prompt_texts(fake_llm, SceneDecision)
     assert "- 甲：" not in simulations[0]  # 挂起者不产宣言，大厅叙事看不到甲
 
 
@@ -2534,7 +2460,7 @@ def test_wait_entry_beat_keeps_next_free_at_deadline(
     assert jia.waiting.until == 100  # clock 0 + until_offset 100
     assert jia.next_free == 100  # 不被同拍失败者 nudge（clock+1）覆写
     assert fake_llm.calls.count(DeliberationOutput) == 2
-    simulations = _prompt_texts(fake_llm, SimulateOutput)
+    simulations = _prompt_texts(fake_llm, SceneDecision)
     assert len(simulations) == 1
     assert "甲等到点。" not in simulations[0]  # 等待不产宣言，甲的意图不进叙事
     assert engine.state().clock == 5  # 拍尾边界取乙的 5，甲的死线不拦本拍
@@ -2655,8 +2581,199 @@ def test_world_trigger_fires_on_matching_event(
     anyio.run(engine.run, 1)
 
     texts = [e.result for e in engine.events().recent(99) if e.kind == "environment"]
+    prompt = _prompt_texts(fake_llm, SceneDecision)[0]
+    assert "信号到了" not in prompt
+    assert "不该触发" not in prompt
     assert any("信号到了" in t for t in texts)  # narrative 事件点名乙：any 触发器命中
     assert not any("不该触发" in t for t in texts)
     remaining = {t.id for t in state.world_triggers}
+    assert any(m.text == "信号到了" and m.source_ids for m in state.characters["甲"].memories)
     assert "信号" not in remaining  # 一次性出队
     assert "无声" in remaining  # 未命中者保留
+
+
+def test_private_speech_and_rendering_never_enter_shared_history(
+    world_config: WorldConfig, fake_llm: FakeLLM
+) -> None:
+    engine = Engine(_crowd_world(world_config), fake_llm)
+    engine.state().world_triggers = [
+        WorldTrigger(id="铃", kind="speech", subject="甲", text="铃响。", location_id="room")
+    ]
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=tuple(_deliberation() for _ in range(3)),
+            lines=(Speech(speaker="甲", listener="乙", text="抽屉里有封信。"),),
+            changes=(
+                SpawnItem(
+                    actor="甲",
+                    name="盒子",
+                    location_id="room",
+                    attributes={"私密/密码": "七七八八"},
+                ),
+            ),
+            narrative="甲搬去了月球。",
+        ),
+    )
+    _enqueue_beat(fake_llm, BeatScript(deliberations=tuple(_deliberation() for _ in range(3))))
+    anyio.run(engine.run, 2)
+    events = list(engine.events())
+    number = next(i for i, e in enumerate(events, 1) if e.kind == "speech")
+    for name, c in engine.state().characters.items():
+        assert (number in {i for m in c.memories for i in m.source_ids}) == (name != "丙")
+        assert all("月球" not in m.text for m in c.memories)
+        assert c.location_id == "room"
+    assert engine.state().world_triggers
+    assert engine.state().items["盒子"].attributes["私密/密码"] == "七七八八"
+    for e in events:
+        if e.visibility == "public":
+            assert "七七八八" not in e.model_dump_json()
+    for schema in (SceneDecision, SimulateOutput, DirectorOutput):
+        for prompt in _prompt_texts(fake_llm, schema):
+            assert "抽屉里有封信" not in prompt
+            assert "月球" not in prompt
+            assert "七七八八" not in prompt
+    assert "抽屉里有封信" not in _prompt_texts(fake_llm, DeliberationOutput)[3]
+
+
+def test_departure_requires_declared_exit(world_config: WorldConfig, fake_llm: FakeLLM) -> None:
+    engine = Engine(world_config, fake_llm)
+    engine.state().locations["hall"].attributes["出口"] = "是"
+    fake_llm.enqueue(
+        SceneDecision(lines=[], changes=[DepartSubject(subject="甲")], time_passed_minutes=1)
+    )
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=(_deliberation(), _deliberation()),
+            changes=(MoveSubject(subject="甲", to_location="hall"),),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    assert fake_llm.calls.count(SceneDecision) == 2
+    assert engine.state().characters["甲"].is_present
+    assert engine.state().characters["甲"].location_id == "hall"
+
+
+@pytest.mark.parametrize(("holder", "completed"), [("甲", False), ("乙", True)])
+def test_handoff_requires_named_recipient(
+    world_config: WorldConfig, fake_llm: FakeLLM, holder: str, *, completed: bool
+) -> None:
+    engine = Engine(world_config, fake_llm)
+    check = MoveSubject(subject="茶杯", to_location="room", holder="乙")
+    plan = DeliberationOutput(
+        thoughts="有点渴。",
+        intention="找甲拿杯子。",
+        new_subgoals=[GoalStep(text="取杯。", check=check)],
+    )
+    record = f"茶杯交由{holder}持有。"
+    progress = GoalProgress(name="乙", node="台阶1", status="completed", evidence=record)
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=(plan, _deliberation()),
+            changes=(check.model_copy(update={"holder": holder, "actor": "甲"}),),
+            director=DirectorOutput(progress=[progress, progress]),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    step = engine.state().characters["乙"].goal_tree.subs[0]
+    assert step.check == check
+    assert (step.status == "completed") == completed
+    assert sum(
+        e.kind == "goal" and "已达成" in e.result and e.goal_node == "台阶1"
+        for e in engine.events()
+    ) == int(completed)
+
+
+def test_departure_checked_without_director_and_only_for_witnesses(
+    world_config: WorldConfig, fake_llm: FakeLLM
+) -> None:
+    config = _three_world(world_config).model_copy(
+        update={"director": DirectorSettings(every=3, act_above=75)}
+    )
+    engine = Engine(config, fake_llm)
+    check = DepartSubject(subject="甲")
+    for _name in ("丙", "乙"):
+        fake_llm.enqueue(
+            DeliberationOutput(
+                thoughts="等甲走。",
+                intention="留意门口。",
+                new_subgoals=[GoalStep(text="等他走。", check=check)],
+            )
+        )
+    fake_llm.enqueue(_deliberation("离开。"))
+    for decision in (
+        SceneDecision(lines=[], changes=[], time_passed_minutes=1),
+        SceneDecision(lines=[], changes=[check], time_passed_minutes=1),
+    ):
+        fake_llm.enqueue(decision)
+        fake_llm.enqueue(SimulateOutput(narrative="屋里静下来。"))
+    anyio.run(engine.run, 1)
+    assert DirectorOutput not in fake_llm.calls
+    assert engine.state().characters["乙"].goal_tree.subs[0].status == "completed"
+    assert engine.state().characters["丙"].goal_tree.subs[0].status == "active"
+    assert all(e.step == 1 for e in engine.events())
+
+
+@pytest.mark.parametrize("evidence", ["我走了。", "按了喇叭。", "甲已离场。"])
+def test_dialogue_or_invented_evidence_never_proves_departure(
+    world_config: WorldConfig, fake_llm: FakeLLM, evidence: str
+) -> None:
+    engine = Engine(world_config, fake_llm)
+    engine.state().characters["甲"].goal_tree = GoalTree(main=MainGoal(text="开车回家。"))
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=(_deliberation(), _deliberation()),
+            lines=(Speech(speaker="甲", text="我走了。"), Speech(speaker="乙", text="按了喇叭。")),
+            narrative="甲已离场。",
+            director=DirectorOutput(
+                progress=[GoalProgress(name="甲", status="completed", evidence=evidence)]
+            ),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    assert engine.state().characters["甲"].is_present
+    assert engine.state().characters["甲"].goal_tree.main.status == "active"
+
+
+@pytest.mark.parametrize("actor", ["乙", "甲"])
+def test_waiting_for_actor_requires_witnessed_action(
+    world_config: WorldConfig, fake_llm: FakeLLM, actor: str | None
+) -> None:
+    engine = Engine(world_config, fake_llm)
+    _enqueue_beat(
+        fake_llm,
+        BeatScript(
+            deliberations=(
+                _deliberation("倒茶。"),
+                _wait_deliberation("等乙倒茶。", kind="action", subject="乙", offset=10),
+            ),
+            lines=(Speech(speaker="乙", text="马上倒。"),),
+            changes=(SetAttribute(actor=actor, subject="茶杯", attribute="内容物", value="茶"),),
+        ),
+    )
+    anyio.run(engine.run, 1)
+    assert (engine.state().characters["甲"].waiting is None) == (actor == "乙")
+
+
+@pytest.mark.parametrize("actor", [None, "外人"])
+def test_item_action_needs_present_actor(
+    world_config: WorldConfig, fake_llm: FakeLLM, actor: str | None
+) -> None:
+    engine = Engine(world_config, fake_llm)
+    fake_llm.enqueue(
+        SceneDecision(
+            lines=[],
+            changes=[SetAttribute(actor=actor, subject="茶杯", attribute="内容物", value="水")],
+            time_passed_minutes=3,
+        )
+    )
+    _enqueue_beat(
+        fake_llm, BeatScript(deliberations=(_deliberation(), _deliberation()), time_passed=1)
+    )
+    anyio.run(engine.run, 1)
+    assert engine.state().items["茶杯"].attributes.get("内容物") != "水"
+    assert fake_llm.calls.count(SceneDecision) == 2
+    assert engine.state().clock == 1

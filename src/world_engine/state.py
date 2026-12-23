@@ -1,6 +1,6 @@
 """结构化的世界状态：管理实体状态、经过校验的状态变更与世界时钟。
 
-``apply_change`` 是接受或拒绝状态变更（无论来自提取器、导演还是玩家）的唯一入口，
+``apply_change`` 是接受或拒绝状态变更（无论来自裁决者、导演还是玩家）的唯一入口，
 确保世界状态始终保持一致；被拒绝的变更不会产生任何副作用。
 """  # allow: SIZE_OK — 统一管理 12 种状态变更的准入与执行，集中在一处便于维护一致性。
 
@@ -16,15 +16,18 @@ from world_engine.schemas import (  # pydantic needs these at runtime for field 
     SCENE_DESCRIPTION_ATTRIBUTE,
     AddSubGoal,
     CharacterCard,
+    DepartSubject,
     EntityChange,
     GoalChange,
     GoalTree,
     LocationCard,
     MainGoal,
     MoveSubject,
+    Presence,
     RemoveItem,
     RetireCharacter,
     RetireLocation,
+    ReturnSubject,
     RosterChange,
     ScheduleEvent,
     SetAttribute,
@@ -45,6 +48,7 @@ from world_engine.schemas import (  # pydantic needs these at runtime for field 
     WorldTimer,
     WorldTrigger,
     Worldview,
+    valid_check,
 )
 
 if TYPE_CHECKING:
@@ -93,6 +97,7 @@ class MemoryEntry(BaseModel):
 
     t: Minutes
     text: str = Field(min_length=1)
+    source_ids: tuple[int, ...] = ()
 
 
 class StandingIntention(BaseModel):
@@ -174,11 +179,21 @@ class CharacterState(BaseModel):
     retirable: bool
     # 剧本设定该角色的目标不可失败或搁置；旧存档缺失该字段时按普通角色处理。
     goal_invincible: bool = False
+    # 在场状态：away 表示暂时离场，location_id 仍保留最后合法地点；旧存档缺省为在场。
+    presence: Presence = "present"
+    departed_at: Minutes | None = None
+    last_location_id: str | None = None
+    depart_note: str | None = None
 
     @property
     def name(self) -> str:
         """返回角色姓名。"""
         return self.card.name
+
+    @property
+    def is_present(self) -> bool:
+        """角色当前是否在可模拟的场景中。"""
+        return self.presence == "present"
 
 
 class ItemState(BaseModel):
@@ -189,6 +204,7 @@ class ItemState(BaseModel):
     name: str
     location_id: str
     holder: str | None = None
+    container: str | None = None
     attributes: dict[str, str] = Field(default_factory=dict)
 
 
@@ -263,12 +279,24 @@ class WorldState(BaseModel):
         return next((loc for loc in self.locations.values() if loc.name == ref), None)
 
     def characters_at(self, location_id: str) -> list[CharacterState]:
-        """返回当前位于指定地点的所有角色。"""
-        return [c for c in self.characters.values() if c.location_id == location_id]
+        """返回当前在场且位于指定地点的所有角色；离场者不占据任何场景。"""
+        return [
+            c for c in self.characters.values() if c.is_present and c.location_id == location_id
+        ]
 
     def items_at(self, location_id: str) -> list[ItemState]:
-        """返回当前位于指定地点（含该处角色持有）的所有物品。"""
-        return [i for i in self.items.values() if i.location_id == location_id]
+        """返回当前位于指定地点的物品；离场者携带的物品不可被原地拾取。"""
+        present: list[ItemState] = []
+        for item in self.items.values():
+            if item.holder is not None:
+                holder = self.characters.get(item.holder)
+                if holder is None or not holder.is_present:
+                    continue
+                if holder.location_id != location_id:
+                    continue
+            if item.location_id == location_id:
+                present.append(item)
+        return present
 
     def format_clock(self) -> str:
         """结合配置的开局时间，将当前时钟格式化为 ``第N天 HH:MM``。"""
@@ -290,6 +318,8 @@ class WorldState(BaseModel):
                 return self._apply_goal_change(change)
             case SpawnCharacter() | RetireCharacter() | SpawnLocation() | RetireLocation():
                 return self._apply_roster_change(change)
+            case DepartSubject() | ReturnSubject():
+                return self._apply_presence_change(change)
             case ScheduleEvent():
                 return self._apply_timer_change(change)
 
@@ -298,14 +328,18 @@ class WorldState(BaseModel):
         match change:
             case SetAttribute(subject=subject, attribute=attribute, value=value):
                 return self._set_attribute(subject, attribute, value)
-            case MoveSubject(subject=subject, to_location=to_location, holder=holder):
-                return self._apply_move(subject, to_location, holder)
+            case MoveSubject(
+                subject=subject, to_location=to_location, holder=holder, container=container
+            ):
+                return self._apply_move(subject, to_location, holder, container)
             case SpawnItem(
                 name=name, location_id=location_id, holder=holder, attributes=attributes
             ):
                 return self._apply_spawn_item(name, location_id, holder, attributes)
             case RemoveItem(subject=subject):
                 return self._apply_remove_item(subject)
+            case DepartSubject() | ReturnSubject():
+                return self._apply_presence_change(change)
 
     def _apply_goal_change(self, change: GoalChange) -> ChangeOutcome:
         """处理目标相关变更：更新目标节点、新增子目标或切换新主线。"""
@@ -329,15 +363,15 @@ class WorldState(BaseModel):
             case RetireLocation(subject=subject):
                 return self._apply_retire_location(subject)
 
-    def _resolve_character_ref(self, ref: str) -> CharacterState | None:
+    def resolve_character(self, ref: str) -> CharacterState | None:
         """按名称查找角色：优先精确匹配，未命中则去除首尾引号空白后再查一次。"""
         return self.characters.get(ref) or self.characters.get(_plain_ref(ref))
 
-    def _resolve_item_ref(self, ref: str) -> ItemState | None:
+    def resolve_item(self, ref: str) -> ItemState | None:
         """按名称查找物品：优先精确匹配，未命中则去除首尾引号空白后再查一次。"""
         return self.items.get(ref) or self.items.get(_plain_ref(ref))
 
-    def _resolve_location_ref(self, ref: str) -> LocationState | None:
+    def resolve_location_ref(self, ref: str) -> LocationState | None:
         """按 id 或名称查找地点：优先精确匹配，未命中则去除首尾引号空白后再查一次。"""
         return self.resolve_location(ref) or self.resolve_location(_plain_ref(ref))
 
@@ -346,15 +380,15 @@ class WorldState(BaseModel):
 
         若目标是地点且属性名为 ``description``，则直接更新地点的场景描述字段。
         """
-        character = self._resolve_character_ref(subject)
+        character = self.resolve_character(subject)
         if character is not None:
             character.attributes[attribute] = value
             return Applied(f"{subject}.{attribute}={value}")
-        item = self._resolve_item_ref(subject)
+        item = self.resolve_item(subject)
         if item is not None:
             item.attributes[attribute] = value
             return Applied(f"{subject}.{attribute}={value}")
-        location = self._resolve_location_ref(subject)
+        location = self.resolve_location_ref(subject)
         if location is None:
             return Rejected(f"set {subject}.{attribute}", f"未知对象：{subject}")
         if attribute == SCENE_DESCRIPTION_ATTRIBUTE:
@@ -363,21 +397,64 @@ class WorldState(BaseModel):
         location.attributes[attribute] = value
         return Applied(f"{subject}.{attribute}={value}")
 
-    def _apply_move(self, subject: str, to_location: str, holder: str | None) -> ChangeOutcome:
+    def _apply_move(
+        self, subject: str, to_location: str, holder: str | None, container: str | None
+    ) -> ChangeOutcome:
         """移动角色或物品：先校验目标地点，再区分角色移动与物品移动（含持有者变更）。"""
-        location = self._resolve_location_ref(to_location)
+        location = self.resolve_location_ref(to_location)
         if location is None:
             return Rejected(f"move {subject} to {to_location}", f"未知地点：{to_location}")
-        character = self._resolve_character_ref(subject)
+        character = self.resolve_character(subject)
         if character is not None:
-            if holder is not None:
+            if holder is not None or container is not None:
                 return Rejected(f"move {subject}", "角色不能被持有，holder 仅适用于物品")
+            if not character.is_present:
+                return Rejected(f"move {subject}", "角色已离场，不能移动")
             character.location_id = location.id
+            for item in self.items.values():
+                if item.holder == character.name:
+                    item.location_id = location.id
             return Applied(f"{subject} -> {location.id}")
-        item = self._resolve_item_ref(subject)
+        return self._move_item(subject, location, holder, container)
+
+    def _move_item(
+        self, subject: str, location: LocationState, holder: str | None, container: str | None
+    ) -> ChangeOutcome:
+        """验证容器关系后一起移动内容物。"""
+        item = self.resolve_item(subject)
         if item is None:
             return Rejected(f"move {subject}", f"未知对象：{subject}")
-        return self._place_item(item, location, holder)
+        if item.holder is not None:
+            holder_character = self.characters.get(item.holder)
+            if holder_character is not None and not holder_character.is_present:
+                return Rejected(f"move {subject}", f"物品由离场者 {item.holder} 携带")
+        if container is not None:
+            parent = self.items.get(container)
+            if holder is not None or not parent or parent.location_id != location.id:
+                return Rejected(f"move {subject}", "容器必须在目标地点且不能同时指定持有人")
+            if item.name in self.container_chain(parent.name):
+                return Rejected(f"move {subject}", "不能循环装载")
+            holder = parent.holder
+        result = self._place_item(item, location, holder)
+        if isinstance(result, Applied):
+            item.container = container
+            for other in self.items.values():
+                if item.name in self.container_chain(other.name):
+                    other.holder = item.holder
+                    other.location_id = item.location_id
+        return result
+
+    def container_chain(self, name: str) -> set[str]:
+        """返回物品及其各层容器，非法引用和循环在读档时拒绝。"""
+        chain: set[str] = set()
+        current: str | None = name
+        while current is not None:
+            if current in chain or current not in self.items:
+                msg = f"物品 {name} 的容器引用无效：{current}"
+                raise ValueError(msg)
+            chain.add(current)
+            current = self.items[current].container
+        return chain
 
     def _apply_spawn_item(
         self,
@@ -413,6 +490,13 @@ class WorldState(BaseModel):
         name = subject if subject in self.items else _plain_ref(subject)
         if name not in self.items:
             return Rejected(f"remove_item {subject}", f"未知物品：{subject}")
+        item = self.items[name]
+        if item.holder is not None:
+            holder_character = self.characters.get(item.holder)
+            if holder_character is not None and not holder_character.is_present:
+                return Rejected(f"remove_item {subject}", f"物品由离场者 {item.holder} 携带")
+        if any(other.container == name for other in self.items.values()):
+            return Rejected(name, "移除前请先取出容器中的物品")
         _ = self.items.pop(name)
         return Applied(f"remove_item {name}")
 
@@ -424,11 +508,18 @@ class WorldState(BaseModel):
             item.location_id = location.id
             item.holder = None
             return Applied(f"{item.name} -> {location.id}")
-        holder_character = self._resolve_character_ref(holder)
+        holder_character = self.resolve_character(holder)
         if holder_character is None:
             return Rejected(f"move {item.name} to {holder}", f"未知持有者：{holder}")
-        item.holder = holder
-        item.location_id = holder_character.location_id
+        if not holder_character.is_present:
+            return Rejected(f"move {item.name} to {holder}", f"持有者已离场：{holder}")
+        if holder_character.location_id != location.id:
+            return Rejected(
+                f"move {item.name} to {holder}",
+                f"持有者 {holder} 不在目标地点 {location.id}",
+            )
+        item.holder = holder_character.name
+        item.location_id = location.id
         return Applied(f"{item.name} -> {holder} 手中")
 
     def _apply_update_goal(self, change: UpdateGoal) -> ChangeOutcome:
@@ -506,10 +597,25 @@ class WorldState(BaseModel):
         character.goal_tree = tree.model_copy(update={"subs": [*tree.subs, sub]})
         return Applied(f"{subject}.goal[{sub.id}] 已立项：{sub.text}")
 
+    def _check_targets(self, owner: str, subs: list[SubGoal]) -> bool:
+        """立项时拒绝可能永远无法观察的验收条件。"""
+        return all(
+            valid_check(
+                step.check,
+                owner,
+                set(self.characters) | {owner},
+                set(self.locations),
+                set(self.items),
+            )
+            for step in subs
+        )
+
     def _subgoal_admission_rejection(
         self, subject: str, tree: GoalTree, sub: SubGoal
     ) -> Rejected | None:
         """检查新增子目标的 id 是否重复，以及声明的前置依赖是否都存在于当前目标树中。"""
+        if not self._check_targets(subject, [sub]):
+            return Rejected(subject, "子目标验收条件引用无效")
         if tree.find(sub.id) is not None:
             return Rejected(f"add_subgoal {subject}.{sub.id}", f"子目标 id 已存在：{sub.id}")
         dangling = [req for req in sub.requires if req not in {s.id for s in tree.subs}]
@@ -538,6 +644,8 @@ class WorldState(BaseModel):
                     f"set_mainline {subject}",
                     "剧本设定该角色的目标不可失败或搁置；新目标不能以失败或搁置状态开始",
                 )
+        if not self._check_targets(subject, subs):
+            return Rejected(subject, "子目标验收条件引用无效")
         try:
             new_tree = GoalTree(main=main, subs=subs)
         except ValueError as err:
@@ -556,6 +664,8 @@ class WorldState(BaseModel):
         target = self.resolve_location(location)
         if target is None:
             return Rejected(f"spawn_character {card.name} at {location}", f"未知地点：{location}")
+        if not self._check_targets(card.name, subs):
+            return Rejected(card.name, "子目标验收条件引用无效")
         try:
             tree = GoalTree(main=MainGoal(text=mainline), subs=subs)
         except ValueError as err:
@@ -585,11 +695,56 @@ class WorldState(BaseModel):
             return Rejected(f"spawn_character {card.name}", reason)
         return None
 
+    def _apply_presence_change(self, change: DepartSubject | ReturnSubject) -> ChangeOutcome:
+        """处理暂时离场与受控回场：离场保留档案和最后地点，回场校验已登记地点。"""
+        character = self.resolve_character(change.subject)
+        if character is None:
+            return Rejected(f"{change.kind} {change.subject}", f"未知角色：{change.subject}")
+        if isinstance(change, DepartSubject):
+            if not character.is_present:
+                return Rejected(f"depart {character.name}", "角色已离场")
+            character.presence = "away"
+            character.departed_at = self.clock
+            character.last_location_id = character.location_id
+            character.depart_note = change.destination_note
+            character.standing = None
+            character.waiting = None
+            character.directive = None
+            return Applied(f"depart {character.name} @ {character.last_location_id}")
+        if character.is_present:
+            return Rejected(f"return {character.name}", "角色仍在场")
+        location = self.resolve_location_ref(change.location_id)
+        if location is None:
+            return Rejected(
+                f"return {character.name} to {change.location_id}",
+                f"未知地点：{change.location_id}",
+            )
+        character.presence = "present"
+        character.location_id = location.id
+        character.last_location_id = location.id
+        character.departed_at = None
+        character.depart_note = None
+        character.standing = None
+        character.waiting = None
+        character.directive = None
+        character.next_free = max(character.next_free, self.clock)
+        for item in self.items.values():
+            if item.holder == character.name:
+                item.location_id = location.id
+        return Applied(f"return {character.name} @ {location.id}")
+
     def _apply_retire_character(self, subject: str) -> ChangeOutcome:
         """角色退场：确认允许退场且主线已结束后，放下随身物品、清理关系条目并移入归档。"""
         character = self.characters.get(subject)
         if character is None:
             return Rejected(f"retire_character {subject}", f"未知角色：{subject}")
+        if character.is_present:
+            return self._apply_retire_character_present(character)
+        return self._apply_retire_character_away(character)
+
+    def _apply_retire_character_present(self, character: CharacterState) -> ChangeOutcome:
+        """处理在场角色的永久退场。"""
+        subject = character.name
         if not character.retirable:
             return Rejected(f"retire_character {subject}", "剧本设定该角色不可退场")
         if len(self.characters) == 1:
@@ -599,6 +754,24 @@ class WorldState(BaseModel):
         for item in self.items.values():
             if item.holder == subject:
                 item.holder = None
+        _ = self.relations.pop(subject, None)
+        _ = self.characters.pop(subject)
+        self.retired_characters[subject] = character
+        return Applied(f"retire_character {subject}")
+
+    def _apply_retire_character_away(self, character: CharacterState) -> ChangeOutcome:
+        """处理离场角色的永久退场，其携带物品留在最后地点。"""
+        subject = character.name
+        if not character.retirable:
+            return Rejected(f"retire_character {subject}", "剧本设定该角色不可退场")
+        if len(self.characters) == 1:
+            return Rejected(f"retire_character {subject}", "不能退场最后一名角色")
+        if character.goal_tree.main.status == "active":
+            return Rejected(f"retire_character {subject}", "主线仍在进行，须先由导演了结或挂起")
+        for item in self.items.values():
+            if item.holder == subject:
+                item.holder = None
+                item.location_id = character.location_id
         _ = self.relations.pop(subject, None)
         _ = self.characters.pop(subject)
         self.retired_characters[subject] = character
@@ -647,6 +820,11 @@ class WorldState(BaseModel):
             return Rejected(f"retire_location {subject}", "地点仍有角色在场")
         if self.items_at(subject):
             return Rejected(f"retire_location {subject}", "地点仍有物品在场")
+        if any(
+            not character.is_present and character.location_id == subject
+            for character in self.characters.values()
+        ):
+            return Rejected(f"retire_location {subject}", "地点仍是离场角色的最后所在地")
         if len(self.locations) == 1:
             return Rejected(f"retire_location {subject}", "不能退场最后一个地点")
         return None

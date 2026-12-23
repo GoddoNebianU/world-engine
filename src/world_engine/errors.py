@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import cast, override
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class EngineAbortedError(Exception):
     """某个运行阶段无法继续，整局应立即终止。"""
 

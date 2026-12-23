@@ -8,18 +8,23 @@ from typing import TYPE_CHECKING, Final
 from world_engine.events import WorldEvent, goal_milestone_event
 from world_engine.schemas import (
     GOAL_STATUS_LABELS,
+    DepartSubject,
     GoalChange,
     GoalStatus,
     GoalTree,
+    MoveSubject,
     PendingResolution,
+    SetAttribute,
     SetMainline,
+    SpeechCheck,
+    SubGoal,
     UpdateGoal,
 )
 from world_engine.state import Applied, Rejected
 
 if TYPE_CHECKING:
     from world_engine.events import EventLog
-    from world_engine.schemas import DirectorOutput
+    from world_engine.schemas import DirectorOutput, GoalCheck, StateChange
     from world_engine.state import ChangeOutcome, Minutes, WorldState
 
 # 连续多少个导演评估周期没有产生目标里程碑时，将该节点列入「久悬」待收口清单。
@@ -52,8 +57,8 @@ def pending_resolutions(
             last_step[(event.owner_name, event.goal_node)] = event.step
     pending: list[PendingResolution] = []
     for character in state.characters.values():
-        if character.goal_invincible:
-            continue  # 受保护角色不允许失败或搁置，不进入强制收口清单。
+        if not character.is_present or character.goal_invincible:
+            continue  # 离场者与受保护角色不进入强制收口清单。
         tree = character.goal_tree
         # 已结项的主线无需再上报，后续立新主线由角色思考阶段负责。
         if tree.main.status == "active":
@@ -84,8 +89,8 @@ def enforce_exhausted_mains(
             last_round[event.owner_name] = event.step // every
     milestones: list[WorldEvent] = []
     for character in state.characters.values():
-        if character.goal_invincible:
-            continue  # 受保护角色的主线不会被系统自动挂起。
+        if not character.is_present or character.goal_invincible:
+            continue  # 离场者与受保护角色的主线不会被系统自动挂起。
         tree = character.goal_tree
         stuck = (
             tree.main.status == "active"
@@ -165,6 +170,70 @@ def _node_statuses(tree: GoalTree) -> dict[str, GoalStatus]:
     return statuses
 
 
+def _matches_check(state: WorldState, check: GoalCheck, effect: StateChange) -> bool:
+    """核对立项时指定的对象与结果，避免用同一拍的其他动作冒充完成。"""
+    if isinstance(check, SpeechCheck):
+        return False
+    if check.actor and getattr(effect, "actor", None) != check.actor:
+        return False
+    if isinstance(check, DepartSubject):
+        actor = state.characters.get(check.subject)
+        return (
+            isinstance(effect, DepartSubject)
+            and effect.subject == check.subject
+            and actor is not None
+            and not actor.is_present
+        )
+    if isinstance(check, MoveSubject):
+        if not isinstance(effect, MoveSubject) or effect.subject != check.subject:
+            return False
+        location = state.resolve_location_ref(check.to_location)
+        return (
+            location is not None
+            and state.resolve_location_ref(effect.to_location) is location
+            and effect.holder == check.holder
+            and effect.container == check.container
+        )
+    return isinstance(effect, SetAttribute) and (
+        effect.subject,
+        effect.attribute,
+        effect.value,
+    ) == (check.subject, check.attribute, check.value)
+
+
+def _fulfilled(state: WorldState, check: GoalCheck, event: WorldEvent) -> bool:
+    """私语只允许参与者核验，同一条原话须同时满足全部条件。"""
+    if not isinstance(check, SpeechCheck):
+        return event.visibility == "public" and any(
+            _matches_check(state, check, e) for e in event.effects
+        )
+    return check.audience in (event.present_names or []) and any(
+        line.speaker == check.speaker
+        and line.act == check.act
+        and (line.listener is None or line.listener == check.audience)
+        and all(term in line.text for term in check.terms)
+        for line in event.lines
+    )
+
+
+def observed_completions(state: WorldState, event: WorldEvent) -> list[UpdateGoal]:
+    """用听众实际见证的行动或原话结算已就绪的步骤。"""
+    if not event.effects and not event.lines:
+        return []
+    return [
+        UpdateGoal(
+            subject=name,
+            node=step.id,
+            status="completed",
+            note=f"第{event.step}拍在{event.location_id}核实。",
+        )
+        for name in event.present_names or []
+        if (tree := state.characters[name].goal_tree).main.status == "active"
+        for step in tree.ready()
+        if step.check is not None and _fulfilled(state, step.check, event)
+    ]
+
+
 def apply_director_verdict(
     state: WorldState, verdict: DirectorOutput, t: Minutes
 ) -> DirectorResult:
@@ -173,11 +242,25 @@ def apply_director_verdict(
     rejected: list[str] = []
     applied: list[str] = []
     milestones: list[WorldEvent] = []
+    seen: set[tuple[str, str]] = set()
     for entry in verdict.progress:
         if entry.name not in state.characters:
             unknown.append(f"{entry.name}.{entry.node}")
             continue
-        tree = state.characters[entry.name].goal_tree
+        character = state.characters[entry.name]
+        tree = character.goal_tree
+        key = (entry.name, entry.node)
+        target = tree.find(entry.node)
+        if isinstance(target, SubGoal) and target not in tree.ready():
+            continue
+        if key in seen or (target and target.status != "active"):
+            continue
+        if entry.status == "completed":
+            rejected.append(f"{entry.name}.{entry.node}（只有当拍条件核验可以判定完成）")
+            continue
+        if not character.is_present:
+            continue
+        seen.add(key)
         if entry.node != "main" and tree.main.status != "active":
             continue  # 主线已结项时，不再更新其下属子目标
         outcome, events = settle_goal_change(
@@ -212,6 +295,8 @@ def _apply_corrections(
         character = state.characters.get(correction.name)
         if character is None:
             unknown.append(f"{correction.name}.correction")
+            continue
+        if not character.is_present:
             continue
         seen.add(correction.name)
         standing = character.standing

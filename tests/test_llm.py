@@ -17,11 +17,9 @@ from world_engine.schemas import (
     CondenseOutput,
     DeliberationOutput,
     DirectorOutput,
-    MemoryBatchOutput,
 )
 from world_engine.simulation.models import (
-    ExtractOutput,
-    ReviewVerdict,
+    SceneDecision,
     SimulateOutput,
 )
 
@@ -190,7 +188,13 @@ def test_transport_failures_back_off_before_raw_retry(
         slept.append(seconds)
 
     flaky = _FlakyModel('{"thoughts": "想。", "intention": "做。"}', failures=2)
-    monkeypatch.setattr(llm_module, "anyio", types.SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(
+        llm_module,
+        "anyio",
+        types.SimpleNamespace(
+            sleep=fake_sleep, move_on_after=anyio.move_on_after, fail_after=anyio.fail_after
+        ),
+    )
     client = DeepSeekClient(LLMSettings(), model=flaky)
 
     out = anyio.run(client.complete, [("user", "问")], DeliberationOutput)
@@ -251,11 +255,9 @@ def test_mechanical_schemas_run_at_low_effort() -> None:
     for schema in (
         CondenseOutput,
         DeliberationOutput,
-        MemoryBatchOutput,
-        ReviewVerdict,  # 审校是清单式判断，走低思考档
     ):
         assert uses_low_effort(schema)  # 复述/压缩/判定类走 low
-    for schema in (DirectorOutput, SimulateOutput, ExtractOutput):
+    for schema in (DirectorOutput, SimulateOutput, SceneDecision):
         assert not uses_low_effort(schema)  # 叙事与判定保持配置档
 
 
@@ -264,3 +266,28 @@ def test_complete_stays_silent_without_usage_report(caplog: pytest.LogCaptureFix
     client, _stub = _client(['{"thoughts": "想。", "intention": "做。"}'])
     _ = anyio.run(client.complete, [("user", "问")], DeliberationOutput)
     assert not any("LLM 用量" in record.message for record in caplog.records)
+
+
+class _HungModel(_StubModel):
+    """模拟连接建立后没有响应。"""
+
+    @override
+    async def ainvoke(self, messages: Messages) -> AIMessage:
+        self.conversations.append(list(messages))
+        await anyio.sleep_forever()
+        raise AssertionError
+
+
+@pytest.mark.parametrize("budget", ["request", "total"])
+def test_timeout_stops_hung_model(monkeypatch: pytest.MonkeyPatch, budget: str) -> None:
+    monkeypatch.setattr(
+        llm_module, "_REQUEST_SECONDS" if budget == "request" else "_TOTAL_SECONDS", 0.01
+    )
+    monkeypatch.setattr(llm_module, "_MAX_ATTEMPTS", 1)
+    model = _HungModel([])
+    client = DeepSeekClient(LLMSettings(), model=model)
+    with pytest.raises(LLMFormatError) as caught:
+        _ = anyio.run(client.complete, [("user", "问。")], DeliberationOutput)
+    assert caught.value.kind == "timeout"
+    assert len(model.conversations) == 1
+    assert ("总时限" in caught.value.detail) == (budget == "total")

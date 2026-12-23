@@ -305,7 +305,38 @@ def test_malformed_json_and_missing_file_rejected(tmp_path: Path) -> None:
         _ = load_config(tmp_path / "不存在.json")
 
 
-def test_bundled_cafe_config_loads() -> None:
-    config = load_config(Path(__file__).parents[1] / "configs" / "cafe.json")
-    assert config.name == "cafe"
-    assert len(config.characters) == 4
+@pytest.mark.parametrize(
+    ("name", "cast_size", "minutes"),
+    [
+        ("cafe", 4, [5, 10]),
+        ("初雪与来客", 3, [10, 25]),
+        ("宵禁与钟声", 5, [5, 10]),
+        ("多摆一副碗筷", 5, [3, 11]),
+    ],
+)
+def test_bundled_config_loads(name: str, cast_size: int, minutes: list[int]) -> None:
+    config = load_config(Path(__file__).parents[1] / "configs" / f"{name}.json")
+    assert config.name == name
+    assert len(config.characters) == cast_size
+    assert [timer.at for timer in config.story.timers] == minutes
+
+
+def test_goal_rejects_unknown_listener(tmp_path: Path) -> None:
+    payload = _mutated()
+    _entry(payload, "characters", 0)["goal"] = {
+        "main": {"text": "归还钥匙", "close_on_subgoals": True},
+        "steps": [
+            {
+                "text": "约定时间",
+                "check": {
+                    "kind": "speech",
+                    "speaker": "甲",
+                    "audience": "陌生人",
+                    "act": "commit",
+                    "terms": ["明天"],
+                },
+            }
+        ],
+    }
+    with pytest.raises(ConfigError, match="无效引用"):
+        _ = load_config(_config_file(tmp_path, payload))

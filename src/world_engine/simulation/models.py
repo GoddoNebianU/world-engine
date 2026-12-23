@@ -1,13 +1,16 @@
-"""模拟管线的 LLM 输出数据模型：包含场景叙事、合规审校与状态提取。"""
+"""场景裁决与展示正文的独立协议。"""
 
 from __future__ import annotations
 
 from typing import ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from world_engine.schemas import (  # noqa: TC001  # pydantic needs this at runtime for field building
-    StateChange,
+    SceneChange,
+)
+from world_engine.schemas import (
+    Speech as Speech,  # noqa: PLC0414, TC001 — 公共导出。
 )
 
 
@@ -17,29 +20,15 @@ class _Output(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
 
-class SimulateOutput(_Output):
-    """单次场景叙事合成的输出结果：一段不少于 500 字的完整叙事正文。"""
-
-    narrative: str = Field(min_length=500)
-
-
-class ExtractOutput(_Output):
-    """状态提取的输出结果：从叙事正文中提取的经过时长与结构化状态变更列表。"""
+class SceneDecision(_Output):
+    """先决定谁说了什么和实际发生的变更，不接受自由格式的结果正文。"""
 
     time_passed_minutes: int = Field(ge=0)
-    changes: list[StateChange] = Field(default_factory=list)
+    lines: list[Speech]
+    changes: list[SceneChange]
 
 
-class ReviewVerdict(_Output):
-    """叙事审校结果：``clean=True`` 表示合规，否则必须在 ``violations`` 列出违规项。"""
+class SimulateOutput(_Output):
+    """给读者的展示文本，不作世界事实。"""
 
-    clean: bool
-    violations: list[str] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _check_violations_present(self) -> ReviewVerdict:
-        """当判定为不合规时，必须提供具体的违规说明。"""
-        if not self.clean and not self.violations:
-            msg = "非 clean 判决必须列出违规"
-            raise ValueError(msg)
-        return self
+    narrative: str = Field(pattern=r"\S")

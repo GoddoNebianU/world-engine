@@ -19,6 +19,7 @@ from world_engine.schemas import (
     GoalTree,
     LocationCard,
     MainGoal,
+    SpeechCheck,
     StoryPlan,
     StorytellerCard,
     SubGoal,
@@ -58,7 +59,15 @@ def world_config() -> WorldConfig:
                 location_id="room",
                 goal_tree=GoalTree(
                     main=MainGoal(text="目标甲"),
-                    subs=[SubGoal(id="子甲", text="甲的子目标。")],
+                    subs=[
+                        SubGoal(
+                            id="子甲",
+                            text="甲的子目标。",
+                            check=SpeechCheck(
+                                speaker="甲", audience="乙", act="commit", terms=["同意"]
+                            ),
+                        )
+                    ],
                 ),
                 retirable=True,
                 goal_invincible=False,

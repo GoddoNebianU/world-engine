@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
-from world_engine.corpus import ANTI_DRAMATIZATION, HEAD, META_BAN, render
-from world_engine.events import WorldEvent, event_visible_to, render_events
+from world_engine.corpus import HEAD, META_BAN, render
+from world_engine.dialogue import settled_text
+from world_engine.events import WorldEvent, render_events
 from world_engine.schemas import GOAL_STATUS_LABELS, SCENE_DESCRIPTION_ATTRIBUTE, WorldTrigger
 
 if TYPE_CHECKING:
@@ -55,12 +56,12 @@ def _storyteller_text(state: WorldState) -> str:
 
 
 def stable_preamble(state: WorldState) -> str:
-    """组装整局通用的静态前缀：固定说明、反戏剧化协议、世界观与讲述者。
+    """组装整局通用的静态前缀：固定说明、世界观与讲述者。
 
     DeepSeek 的缓存按请求前缀匹配生效，因此将固定不变的设定放在最前面、动态变化的状态放在后面，
     便于多次调用之间复用缓存。
     """
-    return f"{HEAD}\n\n{ANTI_DRAMATIZATION}\n\n{_worldview_text(state)}{_storyteller_text(state)}"
+    return f"{HEAD}\n\n{_worldview_text(state)}{_storyteller_text(state)}"
 
 
 # 提示词中单条事件正文的截断字数；提示词内只展示简短梗概，完整正文保存在事件流中。
@@ -89,6 +90,8 @@ def perceive_context(
     events: EventLog, state: WorldState, character: CharacterState
 ) -> CharacterContext:
     """按角色的感知范围筛选可见事件（包括相邻地点传来的大动静），生成提示词上下文。"""
+    if not character.is_present or character.location_id not in state.locations:
+        return CharacterContext(character=character, visible_events=())
     return CharacterContext(
         character=character,
         visible_events=events.perceive(
@@ -139,12 +142,11 @@ def deliberation_messages(  # noqa: PLR0913 — 各纠偏项分别对应独立�
     mandate_tail = (
         f"\n\n### 纠偏\n{_MANDATE_REFUSALS[mandate_refusal]}" if mandate_refusal is not None else ""
     )
+    # 导演能看到全局，纠偏仅触发角色自己重想，不转述可能包含别处消息的原文。
     directive_tail = (
-        f"""
-
+        """
 ### 纠偏（导演指令）
-上一条意图偏离了当前目标，已被导演驳回，请执行以下指令：{director_directive}
-请重新构思此刻的想法与意图，第一步先落实这条指令，推动就绪子目标或主线向前发展。"""
+对照你亲历的事情重看当前目标。已经办妥的事不必再问，受阻时换个做法。"""
         if director_directive is not None
         else ""
     )
@@ -161,10 +163,23 @@ def deliberation_messages(  # noqa: PLR0913 — 各纠偏项分别对应独立�
     tails = f"{correction_tail}{mandate_tail}{directive_tail}{repeat_tail}{refused_block}"
     character_block = _character_block(character)
     user = f"""### 可感知的最近事件
-{events_text(state, context.visible_events, loud_from=loud_from)}
+{
+        events_text(
+            state,
+            context.visible_events,
+            loud_from=loud_from,
+            viewer_name=character.name,
+        )
+    }
+
+### 已经听到的承诺与拒绝（不要反复确认）
+{settled_text(context.visible_events)}
 
 ### 角色资料
 {character_block}{plan_block}{_mandate_block(character.goal_tree)}
+
+### 剧本地点清单
+{locations_text(state)}
 
 ### 所在场景
 {scene_text(state, character.location_id, viewer=character.name)}
@@ -201,52 +216,6 @@ def _mandate_block(tree: GoalTree) -> str:
     return ""
 
 
-def memory_batch_messages(
-    state: WorldState, perceivers: Sequence[CharacterState], step_events: Sequence[WorldEvent]
-) -> Messages:
-    """组装批量记忆生成提示词：在一次调用中为本回合所有感知到事件的角色提炼新记忆。
-
-    角色资料中仅保留人设与最近几条记忆，让模型专注于提炼该角色在本回合新注意到的事实。
-    """
-    roster = "\n".join(f"- {c.name}：{c.card.persona}" for c in perceivers)
-    sections: list[str] = []
-    for character in perceivers:
-        loud_from = frozenset(state.locations[character.location_id].neighbors)
-        visible = [
-            event
-            for event in step_events
-            if event_visible_to(
-                event, character.name, character.location_id, viewer_neighbors=loud_from
-            )
-        ]
-        recent = "\n".join(f"- {m.text}" for m in character.memories[-3:]) or "（无）"
-        sections.append(
-            "#### "
-            + character.name
-            + f"\n近期记忆：\n{recent}\n可感知的本回合事件：\n"
-            + events_text(state, visible, loud_from=loud_from)
-        )
-    system = (
-        f"{stable_preamble(state)}## 任务\n"
-        "请为本回合的每位角色分别提炼新的记忆条目，记录他们刚刚注意到或得知的事实。\n"
-        "面对同一场事件，不同人物留意的重点各不相同，请结合各自的性格与关切进行取舍；"
-        "如果没有值得记住的事，对应列表填 `[]`。\n\n"
-        "## 输出\n"
-        '{"entries": [{"name": "角色名", "notes": ["一句话记忆", "..."]}]}\n\n'
-        "## 要求\n"
-        "- `name` 必须与感知者列表中的姓名完全一致，每位角色都在 `entries` 中占一条记录。\n"
-        "- 每条记忆只能归纳该角色可感知事件里明确写出的事实，不要脑补事件之外的细节，"
-        "也不要把含糊的代称自行推断成某个具体人名（涉及人名时一律照搬事件原文）。\n"
-        "- 只记录新发生、新注意到的事，不要重复场景的静态陈设描写，也不要与近期记忆重复。"
-    )
-    user = f"""### 本回合感知者
-{roster}
-
-### 各角色可感知的本回合事件
-{chr(10).join(sections)}"""
-    return [("system", system), ("user", user)]
-
-
 def _recent_events_block(state: WorldState, events: Sequence[WorldEvent]) -> str:
     """生成导演提示词开头的最近事件段落。"""
     return f"### 最近事件\n{events_text(state, events)}\n\n"
@@ -256,6 +225,8 @@ def _intent_alignment_text(state: WorldState) -> str:
     """列出各角色当前的行动打算，供导演核对是否偏离目标；玩家注入的意图会专门注明无需评判。"""
     lines: list[str] = []
     for character in state.characters.values():
+        if not character.is_present:
+            continue
         standing = character.standing
         if standing is None:
             continue
@@ -286,7 +257,7 @@ def director_messages(
 {public_characters_text(state, with_progress=True)}
 
 ### 各角色目标树（progress 的 node 逐字取自其中的 main 或子目标 id）
-{_goal_trees_text(state, [c.name for c in state.characters.values()])}
+{_goal_trees_text(state, [c.name for c in state.characters.values() if c.is_present])}
 
 ### 当前意图（对照目标树判断是否朝目标推进）
 {_intent_alignment_text(state)}
@@ -315,46 +286,44 @@ def condense_messages(entries: Sequence[MemoryEntry]) -> Messages:
 
 
 def changes_menu(state: WorldState) -> str:
-    """根据当前世界策略，列出状态提取器可提交的变更类型清单。"""
+    """根据当前世界策略，列出状态裁决者可提交的变更类型清单。"""
     lines = [
         (
-            '- {"kind": "set_attribute", "subject": "角色名、物品名或地点(id或名)", '
+            '- {"kind": "set_attribute", "actor": "执行人", '
+            '"subject": "角色名、物品名或地点(id或名)", '
             '"attribute": "属性名", "value": "新值"}'
         ),
         (
-            f'- {{"kind": "set_attribute", "subject": "本场景地点id", '
+            f'- {{"kind": "set_attribute", "actor": "执行人", '
+            '"subject": "本场景地点id", '
             f'"attribute": "{SCENE_DESCRIPTION_ATTRIBUTE}", "value": "改写后的场景描述"}}'
             "（仅当本轮叙事实质改变了该地点的陈设或环境时使用，80-200 字，"
             "只描写该地点边界内的静态环境；若无实质改变请勿提交）"
         ),
         (
-            '- {"kind": "move", "subject": "角色名或物品名", "to_location": "地点id", '
+            '- {"kind": "move", "actor": "执行人", '
+            '"subject": "角色名或物品名", "to_location": "地点id", '
             '"holder": "新持有者角色名或 null"}'
+        ),
+        (
+            '- {"kind": "depart", "actor": "执行人", '
+            '"subject": "角色名", "destination_note": "一句去向说明或 null"}'
+            "（仅当本场角色已明确越过可模拟边界、离开当前场景时使用；"
+            "只是说要走、走到门边、上车或发动车辆时不要提交）"
         ),
     ]
     if state.policies.item_lifecycle:
         lines += [
             (
-                '- {"kind": "spawn_item", "name": "新物品名", "location_id": "本场景地点id", '
+                '- {"kind": "spawn_item", "actor": "执行人", '
+                '"name": "新物品名", "location_id": "本场景地点id", '
                 '"holder": "角色名或 null", "attributes": {}}'
             ),
-            '- {"kind": "remove_item", "subject": "物品名"}（消耗、损毁或丢弃物品时使用）',
+            (
+                '- {"kind": "remove_item", "actor": "执行人", '
+                '"subject": "物品名"}（消耗、损毁或丢弃物品时使用）'
+            ),
         ]
-    lines += [
-        (
-            '- {"kind": "update_goal", "subject": "角色名", "node": "main 或子目标id", '
-            '"status": "active|completed|failed|suspended 或 null", '
-            '"note": "一句评语或证据引用或 null", "text": "改写文本或 null"}'
-        ),
-        (
-            '- {"kind": "add_subgoal", "subject": "行动者本人", '
-            '"sub": {"id": "短id", "text": "目标文本", "requires": ["前置子目标id"]}}'
-        ),
-        (
-            '- {"kind": "set_mainline", "subject": "行动者本人", '
-            '"main": {"text": "新主线", "close_on_subgoals": true}, "subs": []}'
-        ),
-    ]
     return "\n".join(lines)
 
 
@@ -407,20 +376,23 @@ def _story_brief(state: WorldState) -> str:
 {body}"""
 
 
-def render_goal_tree(character: CharacterState) -> str:
+def render_goal_tree(character: CharacterState, *, include_notes: bool = True) -> str:
     """将单个角色的目标树渲染为紧凑的提示词文本。"""
     tree = character.goal_tree
     head = f"主线「{tree.main.text}」（{GOAL_STATUS_LABELS[tree.main.status]}）"
-    lines = [head + _note_suffix(tree.main.note)]
+    lines = [head + _note_suffix(tree.main.note) if include_notes else head]
     ready_ids = {sub.id for sub in tree.ready()}
     for sub in tree.subs:
         if sub.id in ready_ids:
-            lines.append(f"├▶ {sub.id}：{sub.text}（可推进）{_note_suffix(sub.note)}")
+            note = _note_suffix(sub.note) if include_notes else ""
+            lines.append(f"├▶ {sub.id}：{sub.text}（可推进）{note}")
         elif sub.status == "active":
             waiting = "、".join(sub.requires)
             lines.append(f"├⋯ {sub.id}：{sub.text}（待「{waiting}」）")
         else:
             lines.append(f"├✦ {sub.id}：{sub.text}（{GOAL_STATUS_LABELS[sub.status]}）")
+        if sub.check and sub.status == "active":
+            lines.append(f"  完成条件：{sub.check.model_dump_json(exclude_none=True)}")
     return "\n".join(lines)
 
 
@@ -455,42 +427,27 @@ def scene_text(state: WorldState, location_id: str, viewer: str | None = None) -
     """渲染场景信息；指定 ``viewer`` 时，仅本人持有的物品展示私密属性，他人物品只展示公开属性。"""
     location = state.locations[location_id]
     present = present_text(state, location_id)
-    items = state.items_at(location_id)
-    if viewer is None:
-        items_text = _items_text(items, "arbiter")
-    else:
-        own = [i for i in items if i.holder == viewer]
-        others = [i for i in items if i.holder != viewer]
-        parts: list[str] = []
-        if own:
-            parts.append(_items_text(own, "self"))
-        if others:
-            parts.append(_items_text(others, "observer"))
-        items_text = "\n".join(parts) or "（无）"
+    items_text = _items_text(state.items_at(location_id), viewer)
     return (
         f"{location.name}（地点id: {location.id}）\n{location.description}\n"
         f"在场角色：{present}\n在场物品：{items_text}"
     )
 
 
-def _items_text(
-    items: Sequence[ItemState], perspective: Literal["self", "observer", "arbiter"] = "arbiter"
-) -> str:
-    """渲染物品列表；根据 ``perspective`` 决定是否过滤以 ``私密/`` 开头的属性。
-
-    ``self`` 与 ``arbiter`` 展示全部属性，``observer`` 隐去他人持有物品的私密属性。
-    """
+def _items_text(items: Sequence[ItemState], viewer: str | None) -> str:
+    """仅持有人本人可读物品私密属性。"""
     if not items:
         return "（无）"
     lines: list[str] = []
     for item in items:
         holder = f"（{item.holder} 手中）" if item.holder else ""
-        attrs_dict = (
-            {k: v for k, v in item.attributes.items() if not k.startswith("私密/")}
-            if perspective == "observer"
-            else item.attributes
+        if item.container:
+            holder = f"（在{item.container}内）"
+        attrs = "，".join(
+            f"{k}={v}"
+            for k, v in item.attributes.items()
+            if not k.startswith("私密/") or (viewer is not None and viewer == item.holder)
         )
-        attrs = "，".join(f"{k}={v}" for k, v in attrs_dict.items())
         line = f"- 「{item.name}」{holder}"
         if attrs:
             line += f"：{attrs}"
@@ -499,7 +456,13 @@ def _items_text(
 
 
 def _character_block(character: CharacterState, memory_limit: int = 12) -> str:
-    memories = "\n".join(f"- {m.text}" for m in character.memories[-memory_limit:]) or "（无）"
+    background = list(character.card.memories)
+    recent = character.memories[-memory_limit:]
+    earlier = [
+        m.text for m in character.memories[:-memory_limit] if m.text.startswith("[早期记忆摘要]")
+    ]
+    entries = dict.fromkeys([*background, *earlier, *(m.text for m in recent)])
+    memories = "\n".join(f"- {text}" for text in entries) or "（无）"
     attributes = "，".join(f"{k}={v}" for k, v in character.attributes.items()) or "（无）"
     speech = f"\n口吻：{character.card.speech_style}" if character.card.speech_style else ""
     traits = (
@@ -517,7 +480,7 @@ def _character_block(character: CharacterState, memory_limit: int = 12) -> str:
     return (
         f"姓名：{character.name}\n人设：{character.card.persona}{speech}{traits}"
         f"{attrs_block}{memories_block}"
-        f"\n目标：\n{render_goal_tree(character)}{history}{goal_guard}"
+        f"\n目标：\n{render_goal_tree(character, include_notes=False)}{history}{goal_guard}"
     )
 
 
@@ -531,7 +494,7 @@ def public_characters_text(
 ) -> str:
     """渲染角色的公开资料（人设、口吻与当前属性，不包含内心秘密）。"""
     if characters is None:
-        characters = list(state.characters.values())
+        characters = [c for c in state.characters.values() if c.is_present]
     if not characters:
         return "（本场景无其他角色）"
     lines: list[str] = []
@@ -542,8 +505,11 @@ def public_characters_text(
             if character.card.speech_style:
                 line += f"（口吻：{character.card.speech_style}）"
             if with_attributes and character.attributes:
-                attrs = "，".join(f"{k}={v}" for k, v in character.attributes.items())
-                line += f"（属性：{attrs}）"
+                attrs = "，".join(
+                    f"{k}={v}" for k, v in character.attributes.items() if not k.startswith("私密/")
+                )
+                if attrs:
+                    line += f"（属性：{attrs}）"
         if with_progress:
             note = character.goal_tree.main.note
             if note:
@@ -553,11 +519,32 @@ def public_characters_text(
 
 
 def events_text(
-    state: WorldState, events: Sequence[WorldEvent], *, loud_from: frozenset[str] = frozenset()
+    state: WorldState,
+    events: Sequence[WorldEvent],
+    *,
+    loud_from: frozenset[str] = frozenset(),
+    viewer_name: str | None = None,
 ) -> str:
     """将事件列表格式化为提示词文本；``loud_from`` 为当前地点可听见的相邻地点集合。"""
     if not events:
         return "（无）"
     names = {loc_id: loc.name for loc_id, loc in state.locations.items()}
     names.update({loc_id: loc.name for loc_id, loc in state.retired_locations.items()})
-    return render_events(events, names, clip=_EVENT_CLIP, full_step=state.step, loud_from=loud_from)
+    return render_events(
+        events,
+        names,
+        clip=_EVENT_CLIP,
+        full_step=state.step,
+        loud_from=loud_from,
+        viewer_name=viewer_name,
+    )
+
+
+def locations_text(state: WorldState) -> str:
+    """列出剧本中的所有合法地点（ID 与名称）。"""
+    lines = [f"- {loc.id}：{loc.name}" for loc in state.locations.values()]
+    exits = [loc.id for loc in state.locations.values() if loc.attributes.get("出口") == "是"]
+    if exits:
+        lines.append(f"只有在{'、'.join(exits)}才能用 depart 离开模拟区域。")
+        lines.append("区域内取物、挪车用 move 或 set_attribute。")
+    return "\n".join(lines)

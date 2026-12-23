@@ -31,4 +31,3 @@ def render(name: str, /, **fields: str) -> str:
 
 HEAD: str = load_text("head.md")
 META_BAN: str = load_text("meta_ban.md")
-ANTI_DRAMATIZATION: str = load_text("anti_dramatization.md")

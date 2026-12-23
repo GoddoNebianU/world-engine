@@ -13,18 +13,21 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from world_engine.schemas import (  # pydantic needs this at runtime for field building
     CharacterCard,
+    GoalStep,
     GoalTree,
     LocationCard,
     MainGoal,
     Propagation,
     StoryPlan,
     StorytellerCard,
+    SubGoal,
     WaitKind,
     WorldLimits,
     WorldPolicies,
     WorldTimer,
     WorldTrigger,
     Worldview,
+    valid_check,
 )
 
 if TYPE_CHECKING:
@@ -163,7 +166,17 @@ class WorldConfig(BaseModel):
         self._check_roster_caps(len(names), len(location_ids))
         self._check_item_references(location_ids, names)
         self._check_relations(names)
+        self._check_steps(set(names), set(location_ids))
         return self
+
+    def _check_steps(self, names: set[str], locations: set[str]) -> None:
+        """拒绝无法由初始世界中的人物与物品核验的剧本引用。"""
+        items = {item.name for item in self.items}
+        for spec in self.characters:
+            for step in spec.goal_tree.subs:
+                if not valid_check(step.check, spec.card.name, names, locations, items):
+                    msg = f"{spec.card.name} 的 {step.id} 完成条件含无效引用"
+                    raise ValueError(msg)
 
     def _check_relations(self, names: list[str]) -> None:
         unknown = [name for name in self.relations if name not in names]
@@ -221,6 +234,12 @@ class _RawGoal(BaseModel):
     main: _RawMain
 
 
+class _PlannedGoal(_RawGoal):
+    """显式验收条件的新版剧本。旧格式仍由角色在首拍自行拆解。"""
+
+    steps: list[GoalStep] = Field(min_length=1)
+
+
 class _RawLocation(BaseModel):
     """单文件剧本中的地点条目：环境描述与静态属性直接内联。"""
 
@@ -256,7 +275,7 @@ class _RawCharacter(BaseModel):
     traits: dict[str, str]
     memories: list[str]
     location: str = Field(min_length=1)
-    goal: _RawGoal
+    goal: _PlannedGoal | _RawGoal
     retirable: bool
     goal_invincible: bool
 
@@ -544,4 +563,11 @@ def _resolve_characters(raws: list[_RawCharacter]) -> list[CharacterSpec]:
 
 def _goal_tree(goal: _RawGoal) -> GoalTree:
     main = goal.main
-    return GoalTree(main=MainGoal(text=main.text, close_on_subgoals=main.close_on_subgoals))
+    steps = goal.steps if isinstance(goal, _PlannedGoal) else []
+    return GoalTree(
+        main=MainGoal(text=main.text, close_on_subgoals=main.close_on_subgoals),
+        subs=[
+            SubGoal(id=f"台阶{idx}", text=step.text, check=step.check)
+            for idx, step in enumerate(steps, 1)
+        ],
+    )

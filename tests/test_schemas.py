@@ -12,8 +12,6 @@ from world_engine.schemas import (
     GoalTree,
     IntentCorrection,
     MainGoal,
-    MemoryBatchOutput,
-    MemoryNotes,
     SubGoal,
     UpdateGoal,
     WaitSpec,
@@ -47,18 +45,6 @@ def test_thoughts_reject_over_limit() -> None:
     with pytest.raises(ValidationError):
         _ = DeliberationOutput(thoughts="长" * 601, intention="做。")
     assert DeliberationOutput(thoughts="短。", intention="做。").thoughts == "短。"
-
-
-def test_memory_batch_groups_notes_by_perceiver_name() -> None:
-    batch = MemoryBatchOutput(
-        entries=[
-            MemoryNotes(name="甲", notes=["甲记了一笔。", ""]),
-            MemoryNotes(name="乙"),
-        ]
-    )
-    assert [entry.name for entry in batch.entries] == ["甲", "乙"]
-    assert batch.entries[0].notes == ["甲记了一笔。", ""]
-    assert batch.entries[1].notes == []
 
 
 def test_update_goal_requires_at_least_one_field() -> None:

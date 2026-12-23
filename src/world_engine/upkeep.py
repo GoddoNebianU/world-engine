@@ -17,15 +17,13 @@ from world_engine.director import (
     pending_resolutions,
 )
 from world_engine.errors import EngineAbortedError
-from world_engine.events import event_visible_to
 from world_engine.llm import LLMClient, LLMFormatError
-from world_engine.memory import append_notes, condense, needs_condense
+from world_engine.memory import condense, needs_condense, remember
 from world_engine.prompts import (
     condense_messages,
     director_messages,
-    memory_batch_messages,
 )
-from world_engine.schemas import CondenseOutput, DirectorOutput, MemoryBatchOutput
+from world_engine.schemas import CondenseOutput, DirectorOutput
 
 if TYPE_CHECKING:
     import logging
@@ -34,7 +32,7 @@ if TYPE_CHECKING:
     from world_engine.config import DirectorSettings, MemorySettings
     from world_engine.director import DirectorResult
     from world_engine.events import EventLog, WorldEvent
-    from world_engine.state import CharacterState, Minutes, WorldState
+    from world_engine.state import CharacterState, WorldState
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,54 +46,15 @@ class UpkeepDeps:
 
 
 async def update_memories(
-    deps: UpkeepDeps, state: WorldState, step_events: Sequence[WorldEvent], t: Minutes
+    deps: UpkeepDeps, state: WorldState, numbered: Sequence[tuple[int, WorldEvent]]
 ) -> None:
-    """批量整理角色记忆：一次调用为所有感知到本拍事件的角色追加记忆，并在超出上限时触发压缩。"""
-    if not step_events:
-        return
-    perceivers = [
-        character
-        for character in state.characters.values()
-        if any(
-            event_visible_to(
-                event,
-                character.name,
-                character.location_id,
-                viewer_neighbors=frozenset(state.locations[character.location_id].neighbors),
-            )
-            for event in step_events
-        )
-    ]
-    if not perceivers:
-        return
-    try:
-        batch = await deps.llm.complete(
-            memory_batch_messages(state, perceivers, step_events), MemoryBatchOutput
-        )
-    except LLMFormatError as err:
-        msg = f"记忆批次失败：{err}"
-        stage = "记忆官"
-        raise EngineAbortedError(stage, msg) from err
-    notes_by_name: dict[str, list[str]] = {}
-    for entry in batch.entries:
-        if entry.name in notes_by_name:
-            deps.log.warning("[记忆官] 记忆批次重复角色，取首次出现 name=%s", entry.name)
-            continue
-        notes_by_name[entry.name] = entry.notes
-    over_cap: list[CharacterState] = []
-    for character in perceivers:
-        notes = notes_by_name.get(character.name)
-        if notes is None:
-            deps.log.warning("[记忆官] 记忆批次缺少感知者记录 name=%s", character.name)
-            continue
-        added = append_notes(character, notes, t=t)
-        deps.log.info("[记忆官] 记忆更新 name=%s added=%d", character.name, added)
-        if needs_condense(character, deps.memory.cap):
-            over_cap.append(character)
-    # 按角色并行压缩超限记忆，单个角色压缩失败不影响其他角色。
+    """直接记住能感知的事实，只有超限压缩才需要按角色调用模型。"""
+    for number, event in numbered:
+        remember(state, event, number)
     async with anyio.create_task_group() as tg:
-        for character in over_cap:
-            _ = tg.start_soon(_condense, deps, character)
+        for character in state.characters.values():
+            if needs_condense(character, deps.memory.cap):
+                _ = tg.start_soon(_condense, deps, character)
 
 
 async def _condense(deps: UpkeepDeps, character: CharacterState) -> None:
@@ -118,9 +77,10 @@ async def _condense(deps: UpkeepDeps, character: CharacterState) -> None:
 async def run_director(deps: UpkeepDeps, state: WorldState, events: EventLog) -> None:
     """运行导演评估：单次调用产出目标进展判定、戏剧张力与行动纠偏；失败时终止本局。"""
     try:
+        visible = [e for e in events.recent(40) if e.visibility == "public"][-20:]
         pending = pending_resolutions(state, events, every=deps.director.every)
         verdict = await deps.llm.complete(
-            director_messages(state, events.recent(20), deps.director.act_above, pending),
+            director_messages(state, visible, deps.director.act_above, pending),
             DirectorOutput,
         )
     except LLMFormatError as err:

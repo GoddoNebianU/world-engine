@@ -307,3 +307,18 @@ def test_perceive_routes_adjacent_loud_and_keeps_normal_out() -> None:
     assert [e.step for e in routed] == [1, 2]  # 同场 + 邻接 loud；邻接 normal 不放行
     plain = log.perceive("乙", "room")
     assert [e.step for e in plain] == [1]  # 无邻接声明的负对照
+
+
+def test_scene_history_only_replays_local_outcome_and_audible_events() -> None:
+    previous = _event(1, "room", "甲", []).model_copy(update={"kind": "narrative"})
+    latest = previous.model_copy(update={"step": 2, "intention": "想出门", "result": "门锁着。"})
+    rain = _event(3, "room", "甲", []).model_copy(update={"kind": "environment"})
+    other = rain.model_copy(update={"location_id": "hall"})
+    loud = other.model_copy(update={"propagation": "loud"})
+    secret = loud.model_copy(update={"visibility": "private"})
+    log = EventLog([previous, latest, rain, other, loud, secret])
+    assert log.scene_history("room", frozenset({"hall"})) == [latest, rain, loud]
+    assert log.scene_history("room", frozenset()) == [latest, rain]
+    text = render_events([latest], {"room": "房间"})
+    assert "门锁着。" in text
+    assert "想出门" not in text

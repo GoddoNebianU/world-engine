@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from world_engine.memory import append_notes, condense, needs_condense
 from world_engine.schemas import CharacterCard, GoalTree, MainGoal
-from world_engine.state import CharacterState, Minutes
+from world_engine.state import CharacterState, MemoryEntry, Minutes
 
 
 def _char() -> CharacterState:
@@ -40,3 +40,13 @@ def test_condense_keeps_tail_and_anchors_summary_at_oldest_time() -> None:
     condense(character, keep_last=2, summary="早期的事。")
     assert [m.text for m in character.memories] == ["[早期记忆摘要] 早期的事。", "记忆3", "记忆4"]
     assert character.memories[0].t == 0
+
+
+def test_repeated_compression_keeps_source_order() -> None:
+    character = _char()
+    character.memories = [
+        MemoryEntry(t=Minutes(i), text="原话。", source_ids=(i,)) for i in range(1, 6)
+    ]
+    condense(character, keep_last=2, summary="第一次。")
+    condense(character, keep_last=1, summary="第二次。")
+    assert [m.source_ids for m in character.memories] == [(1, 2, 3, 4), (5,)]

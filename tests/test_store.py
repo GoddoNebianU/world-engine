@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from world_engine.events import EventLog
+from world_engine.events import EventLog, WorldEvent
 from world_engine.schemas import (
     RetireCharacter,
     RetireLocation,
@@ -20,6 +20,8 @@ from world_engine.schemas import (
 from world_engine.state import (
     Applied,
     CharacterState,
+    ItemState,
+    MemoryEntry,
     Minutes,
     StandingIntention,
     WaitingState,
@@ -475,3 +477,43 @@ def test_director_directive_and_player_origin_survive_roundtrip(
     standing = rebuilt.characters["乙"].standing
     assert standing is not None
     assert standing.from_player is True
+
+
+@pytest.mark.parametrize("number", [0, 1, 2])
+def test_load_rejects_private_or_missing_memory_source(
+    tmp_path: Path, world_config: WorldConfig, number: int
+) -> None:
+    store, state = _save(tmp_path, world_config)
+    events = EventLog()
+    events.append(
+        WorldEvent(
+            start=Minutes(0),
+            step=1,
+            owner_name="乙",
+            kind="action",
+            visibility="private",
+            intention="",
+            result="秘密。",
+            location_id="room",
+        )
+    )
+    _ = store.flush_events(events)
+    state.characters["甲"].memories = [
+        MemoryEntry(t=Minutes(0), text="秘密。", source_ids=(number,))
+    ]
+    store.persist_state(state)
+    with pytest.raises(StoreError, match="记忆来源"):
+        _ = store.load_state()
+
+
+def test_container_roundtrip_rejects_cycle(tmp_path: Path, world_config: WorldConfig) -> None:
+    store, state = _save(tmp_path, world_config)
+    state.items["箱"] = ItemState(name="箱", location_id="room")
+    state.items["袋"] = ItemState(name="袋", location_id="room", container="箱")
+    store.persist_state(state)
+    rebuilt = store.load_state()
+    assert rebuilt.items["袋"].container == "箱"
+    rebuilt.items["箱"].container = "袋"
+    store.persist_state(rebuilt)
+    with pytest.raises(StoreError):
+        _ = store.load_state()

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 type Visibility = Literal["public", "private"]
 type Propagation = Literal["normal", "loud"]
+type Presence = Literal["present", "away"]
 
 type GoalStatus = Literal["active", "completed", "failed", "suspended"]
 
@@ -25,7 +26,7 @@ GOAL_STATUS_LABELS: dict[GoalStatus, str] = {
 # 目标必答条件：主线进入终态时必须确立新主线；主线进行中但没有子目标时必须拆分初始子目标。
 type LegislativeMandate = Literal["mainline", "subgoals"]
 
-# 场景描述的属性键名：提取器通过 set_attribute 更新地点描述时使用该键，供 state 与 prompts 共用。
+# 场景描述的属性键名：裁决者通过 set_attribute 更新地点描述时使用该键，供 state 与 prompts 共用。
 SCENE_DESCRIPTION_ATTRIBUTE: Final[str] = "description"
 
 # 留场原因的属性键名：在地点配置中声明后会注入叙事提示词，为角色留在该场景提供现实理由。
@@ -79,11 +80,115 @@ class LocationCard(_Frozen):
     attributes: dict[str, str] = Field(default_factory=dict)
 
 
+class SetAttribute(_Output):
+    """设置角色、物品或地点的单个属性。"""
+
+    kind: Literal["set_attribute"] = "set_attribute"
+    actor: str | None = Field(default=None, min_length=1)
+    subject: str = Field(min_length=1)
+    attribute: str = Field(min_length=1)
+    value: str
+
+
+class MoveSubject(_Output):
+    """将角色或物品移动到指定地点（物品还可同时更新持有者）。"""
+
+    kind: Literal["move"] = "move"
+    actor: str | None = Field(default=None, min_length=1)
+    subject: str = Field(min_length=1)
+    to_location: str = Field(min_length=1)
+    container: str | None = Field(default=None, min_length=1)
+    holder: str | None = None
+
+
+class DepartSubject(_Output):
+    """让一名在场角色暂时离场：其档案、目标、记忆和持有物保留，最后所在地点不变。
+
+    只有角色已经明确越过可模拟的场景边界时才可提交此变更；仅仅说打算离开、
+    走到门边、上车或发动车辆都不足以离场。
+    """
+
+    kind: Literal["depart"] = "depart"
+    actor: str | None = Field(default=None, min_length=1)
+    subject: str = Field(min_length=1)
+    destination_note: str | None = Field(default=None, min_length=1)
+
+
+type SpeechAct = Literal["ask", "request", "commit", "refuse", "state", "other"]
+
+
+class Speech(_Frozen):
+    """原话和对话行为。listener 只用于私语。"""
+
+    speaker: str = Field(pattern=r"\S")
+    listener: str | None = None
+    text: str = Field(pattern=r"\S")
+    act: SpeechAct = "other"
+    topic: str = ""
+
+
+class SpeechCheck(_Frozen):
+    """预先指定的发言人、听众、行为和原话中的必要词组。"""
+
+    kind: Literal["speech"] = "speech"
+    speaker: str = Field(min_length=1)
+    audience: str = Field(min_length=1)
+    act: SpeechAct
+    terms: list[Annotated[str, Field(pattern=r"\S")]] = Field(min_length=1)
+
+
+type GoalCheck = Annotated[
+    DepartSubject | MoveSubject | SetAttribute | SpeechCheck, Field(discriminator="kind")
+]
+
+
+def valid_check(
+    check: GoalCheck | None, owner: str, names: set[str], locations: set[str], items: set[str]
+) -> bool:
+    """脚本和运行时生成的验收条件共用同一套对象引用规则。"""
+    if check is None:
+        return True
+    if isinstance(check, SpeechCheck):
+        return (
+            check.speaker != check.audience
+            and {check.speaker, check.audience} <= names
+            and owner in {check.speaker, check.audience}
+        )
+    if check.actor is not None and check.actor not in names:
+        return False
+    if isinstance(check, DepartSubject):
+        return check.subject in names
+    if isinstance(check, MoveSubject):
+        return _valid_move(check, names, locations, items)
+    return check.subject in names | items | locations and not check.attribute.startswith("私密/")
+
+
+def _valid_move(check: MoveSubject, names: set[str], locations: set[str], items: set[str]) -> bool:
+    if check.subject in names:
+        return check.to_location in locations and not check.container and not check.holder
+    return (
+        check.subject in items
+        and check.to_location in locations
+        and check.holder in names | {None}
+        and check.container in items | {None}
+        and check.container != check.subject
+        and not (check.holder and check.container)
+    )
+
+
+class GoalStep(_Frozen):
+    """立项时绑定预期行动或发言，结算时只读核对，绝不直接执行。"""
+
+    text: str = Field(min_length=1)
+    check: GoalCheck
+
+
 class SubGoal(_Frozen):
     """服务于主线的单个子目标；``requires`` 用于声明前置依赖关系（并行或串行）。"""
 
     id: str = Field(min_length=1)
     text: str = Field(min_length=1)
+    check: GoalCheck | None = None
     requires: list[str] = Field(default_factory=list)
     status: GoalStatus = "active"
     note: str = ""
@@ -156,33 +261,16 @@ class WorldLimits(_Frozen):
 
 
 class WorldPolicies(_Frozen):
-    """提取器变更策略配置：角色名册与地图对模型封闭，增删角色和地点仅限玩家与引擎接口。"""
+    """裁决者变更策略配置：角色名册与地图对模型封闭，增删角色和地点仅限玩家与引擎接口。"""
 
     item_lifecycle: bool = True
-
-
-class SetAttribute(_Output):
-    """设置角色、物品或地点的单个属性。"""
-
-    kind: Literal["set_attribute"] = "set_attribute"
-    subject: str = Field(min_length=1)
-    attribute: str = Field(min_length=1)
-    value: str
-
-
-class MoveSubject(_Output):
-    """将角色或物品移动到指定地点（物品还可同时更新持有者）。"""
-
-    kind: Literal["move"] = "move"
-    subject: str = Field(min_length=1)
-    to_location: str = Field(min_length=1)
-    holder: str | None = None
 
 
 class SpawnItem(_Output):
     """在指定地点生成一件新物品。"""
 
     kind: Literal["spawn_item"] = "spawn_item"
+    actor: str | None = Field(default=None, min_length=1)
     name: str = Field(min_length=1)
     location_id: str = Field(min_length=1)
     holder: str | None = None
@@ -193,6 +281,7 @@ class RemoveItem(_Output):
     """销毁或消耗一件现有物品。"""
 
     kind: Literal["remove_item"] = "remove_item"
+    actor: str | None = Field(default=None, min_length=1)
     subject: str = Field(min_length=1)
 
 
@@ -247,6 +336,14 @@ class RetireCharacter(_Output):
 
     kind: Literal["retire_character"] = "retire_character"
     subject: str = Field(min_length=1)
+
+
+class ReturnSubject(_Output):
+    """让一名暂时离场的角色回到一个已登记地点；由受控 API 或引擎机制提交。"""
+
+    kind: Literal["return"] = "return"
+    subject: str = Field(min_length=1)
+    location_id: str = Field(min_length=1)
 
 
 class SpawnLocation(_Output):
@@ -308,7 +405,7 @@ class WorldTrigger(_Frozen):
 class StoryBrief(_Frozen):
     """仅供导演参考的剧情简报：包含整体故事弧线与各角色的剧情定位。
 
-    只会注入导演提示词的“剧情简报”小节，对角色、叙事者与提取器一律隐藏，
+    只会注入导演提示词的“剧情简报”小节，对角色、叙事者与裁决者一律隐藏，
     确保未来的剧情安排与幕后设定不会提前泄露给角色。
     """
 
@@ -329,6 +426,10 @@ class StoryPlan(_Frozen):
     triggers: list[WorldTrigger] = Field(default_factory=list)
 
 
+SceneChange = Annotated[
+    SetAttribute | MoveSubject | SpawnItem | RemoveItem | DepartSubject, Field(discriminator="kind")
+]
+
 StateChange = Annotated[
     SetAttribute
     | MoveSubject
@@ -339,6 +440,8 @@ StateChange = Annotated[
     | SetMainline
     | SpawnCharacter
     | RetireCharacter
+    | DepartSubject
+    | ReturnSubject
     | SpawnLocation
     | RetireLocation
     | ScheduleEvent,
@@ -348,11 +451,15 @@ StateChange = Annotated[
 # 单次主动等待的最大时长上限（分钟，即一天）：用于限制 until_offset。
 _WAIT_OFFSET_MAX: Final[int] = 1440
 
-type EntityChange = SetAttribute | MoveSubject | SpawnItem | RemoveItem
+type EntityChange = (
+    SetAttribute | MoveSubject | SpawnItem | RemoveItem | DepartSubject | ReturnSubject
+)
 
 type GoalChange = UpdateGoal | AddSubGoal | SetMainline
 
 type RosterChange = SpawnCharacter | RetireCharacter | SpawnLocation | RetireLocation
+
+type PresenceChange = DepartSubject | ReturnSubject
 
 type TimerChange = ScheduleEvent
 
@@ -385,32 +492,18 @@ class DeliberationOutput(_Output):
     targets: list[str] = Field(default_factory=list)  # 动作直接涉及的在场角色名
     wait: WaitSpec | None = None  # 原地等待条件：仅在明确等人、等信号或等到某时刻时填写
     new_mainline: str | None = Field(default=None, min_length=1)  # 旧主线结束后的新主线
-    new_subgoals: list[Annotated[str, Field(min_length=1)]] = Field(
-        default_factory=list
-    )  # 尚无子目标时拆出的初始步骤
-
-
-class MemoryNotes(_Output):
-    """单个角色根据自己所感知事件整理出的新记忆条目。"""
-
-    name: str = Field(min_length=1)
-    notes: list[str] = Field(default_factory=list)
-
-
-class MemoryBatchOutput(_Output):
-    """单次批量记忆整理调用为所有感知者产出的记忆结果。"""
-
-    entries: list[MemoryNotes] = Field(default_factory=list)
+    new_subgoals: list[GoalStep] = Field(default_factory=list)  # 尚无子目标时拆出的初始步骤
 
 
 class GoalProgress(_Output):
     """导演对单个角色目标树中某个节点的状态判定。
 
-    只需对照最近发生的事件判断该目标节点是否已达成、受挫或搁置，并附上简短的事实依据。
+    只报告进展、受挫或搁置。完成由事件条件判定。
     """
 
     name: str = Field(min_length=1)
     node: str = "main"
+    evidence: str = ""
     note: str = ""
     status: GoalStatus | None = None
 
@@ -431,7 +524,7 @@ class IntentCorrection(_Output):
     """导演向偏离目标的角色下发的行动纠偏提示。
 
     仅针对当前行动打算未能推进目标的角色；``directive`` 是一句具体可执行的行动提醒，
-    会在该角色下一次生成想法时注入提示词。
+    原文仅供复盘，角色只接收重想信号。
     """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")

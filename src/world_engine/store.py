@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, override
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from world_engine.events import EventLog
+from world_engine.events import EventLog, event_visible_to
 from world_engine.schemas import (  # pydantic builds fields from these at runtime
     StoryBrief,
     StorytellerCard,
@@ -206,7 +206,31 @@ class RunStore:
             story=world.story,
         )
         self._check_cross_references(state)
+        for item in state.items.values():
+            if item.container is None:
+                continue
+            try:
+                _ = state.container_chain(item.name)
+            except ValueError as err:
+                raise StoreError(self._root, str(err)) from err
+            parent = state.items[item.container]
+            if (parent.location_id, parent.holder) != (item.location_id, item.holder):
+                raise StoreError(self._root, f"{item.name} 与容器位置或持有人不符")
+        self._check_memory_sources(state)
         return state
+
+    def _check_memory_sources(self, state: WorldState) -> None:
+        """读档时拒绝引用不存在或当时无权感知的事件。旧记忆没有来源时保持兼容。"""
+        records = list(self.load_events())
+        for person in (*state.characters.values(), *state.retired_characters.values()):
+            for entry in person.memories:
+                for number in entry.source_ids:
+                    if not (1 <= number <= len(records)) or not event_visible_to(
+                        records[number - 1], person.name, person.location_id
+                    ):
+                        raise StoreError(
+                            self._root, f"{person.name} 的记忆来源无效或不可见：{number}"
+                        )
 
     def _check_cross_references(self, state: WorldState) -> None:
         problems = [

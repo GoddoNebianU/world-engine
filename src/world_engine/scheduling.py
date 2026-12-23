@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from world_engine.events import WorldEvent, environment_event
+from world_engine.events import WorldEvent, environment_event, event_visible_to
+from world_engine.schemas import DepartSubject, MoveSubject, RemoveItem, SetAttribute, SpawnItem
 from world_engine.state import Minutes
 
 if TYPE_CHECKING:
@@ -16,20 +17,28 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from world_engine.events import EventLog
-    from world_engine.schemas import WaitKind, WorldTrigger
+    from world_engine.schemas import Propagation, WaitKind, WorldTrigger
     from world_engine.state import WorldState
 
 
 def next_boundary(state: WorldState) -> Minutes:
-    """计算全局下一个时间边界：取所有角色的 ``next_free`` 与所有定时器触发时刻中的最小值。"""
-    candidates: list[int] = [c.next_free for c in state.characters.values()]
+    """计算全局下一个时间边界：取在场角色的 ``next_free`` 与所有定时器触发时刻中的最小值。"""
+    candidates: list[int] = [c.next_free for c in state.characters.values() if c.is_present]
     candidates.extend(timer.at for timer in state.timers)
-    return Minutes(min(candidates))
+    return Minutes(min(candidates)) if candidates else state.clock
+
+
+def has_runway(state: WorldState) -> bool:
+    """世界是否仍有可推进的边界：至少有一名在场角色或一个未来定时器。"""
+    return any(c.is_present for c in state.characters.values()) or bool(state.timers)
 
 
 def has_ready_actor(state: WorldState) -> bool:
-    """判断当前时间点是否有已到行动时间且未处于等待状态的角色。"""
-    return any(c.next_free <= state.clock and c.waiting is None for c in state.characters.values())
+    """判断当前时间点是否有已到行动时间且未处于等待状态的在场角色。"""
+    return any(
+        c.is_present and c.next_free <= state.clock and c.waiting is None
+        for c in state.characters.values()
+    )
 
 
 def has_due_timer(state: WorldState) -> bool:
@@ -38,15 +47,18 @@ def has_due_timer(state: WorldState) -> bool:
 
 
 def has_due_waiter(state: WorldState) -> bool:
-    """判断是否有等待角色的截止时间已到（``clock >= until``）。"""
+    """判断是否有在场等待角色的截止时间已到（``clock >= until``）。"""
     return any(
-        c.waiting is not None and c.waiting.until <= state.clock for c in state.characters.values()
+        c.is_present and c.waiting is not None and c.waiting.until <= state.clock
+        for c in state.characters.values()
     )
 
 
 def wake_due_waiters(state: WorldState, rethink: set[str], log: logging.Logger) -> None:
-    """在拍首唤醒所有已到截止时间的等待角色：清除等待状态、加入重想集合，使之在本拍即可行动。"""
+    """在拍首唤醒所有已到截止时间的在场等待角色：清除等待状态、加入重想集合，使之在本拍即可行动。"""
     for character in state.characters.values():
+        if not character.is_present:
+            continue
         wait = character.waiting
         if wait is None or state.clock < wait.until:
             continue
@@ -68,11 +80,20 @@ def wake_matching_waiters(
     截止时间到期的唤醒已在拍首完成，此处不再重复检查。
     """
     for character in state.characters.values():
+        if not character.is_present:
+            continue
         wait = character.waiting
         if wait is None:
             continue
         if not any(
-            _axis_matches(event, wait.kind, wait.location, wait.subject) for event in events
+            _axis_matches(event, wait.kind, wait.location, wait.subject)
+            and event_visible_to(
+                event,
+                character.name,
+                character.location_id,
+                viewer_neighbors=frozenset(state.locations[character.location_id].neighbors),
+            )
+            for event in events
         ):
             continue
         log.info("[引擎] 等待事件匹配唤醒 name=%s", character.name)
@@ -85,11 +106,40 @@ def _axis_matches(
     event: WorldEvent, kind: WaitKind, location: str | None, subject: str | None
 ) -> bool:
     """按事件类别、地点与相关人物三个维度做确定性匹配，供角色等待唤醒与世界触发器共用。"""
+    if kind == "action" and event.kind == "narrative":
+        return location in (None, event.location_id) and any(
+            isinstance(change, (MoveSubject, DepartSubject, SpawnItem, SetAttribute, RemoveItem))
+            and (
+                subject is None
+                or change.actor == subject
+                or (isinstance(change, (MoveSubject, DepartSubject)) and change.subject == subject)
+            )
+            for change in event.effects
+        )
+    if kind == "speech" and event.kind == "narrative":
+        return (
+            bool(event.speakers)
+            and location in (None, event.location_id)
+            and (subject is None or subject in event.speakers)
+        )
     if kind not in ("any", event.kind):
         return False
     if location is not None and location != event.location_id:
         return False
     return subject is None or subject == event.owner_name or subject in event.influenced_names
+
+
+def _audience(
+    state: WorldState, location_id: str, propagation: Propagation
+) -> tuple[list[str], list[str]]:
+    """冻结事件发生时的直接在场观众与邻场听众名单。"""
+    present = sorted(c.name for c in state.characters_at(location_id))
+    nearby: list[str] = []
+    if propagation == "loud":
+        for location in state.locations.values():
+            if location_id in location.neighbors:
+                nearby.extend(c.name for c in state.characters_at(location.id))
+    return present, sorted(nearby)
 
 
 def fire_due_timers(
@@ -116,6 +166,7 @@ def fire_due_timers(
                 timer.location_id,
             )
             continue
+        present_names, nearby_names = _audience(state, location.id, timer.propagation)
         event = environment_event(
             start=state.clock,
             step=label,
@@ -123,6 +174,8 @@ def fire_due_timers(
             location_id=location.id,
             influenced_names=[],
             propagation=timer.propagation,
+            present_names=present_names,
+            nearby_names=nearby_names,
         )
         events.append(event)
         log.info("[引擎] 定时器落事件 at=%d location=%s\n%s", timer.at, location.id, timer.text)
@@ -145,6 +198,7 @@ def fire_world_triggers(
         if not any(
             _axis_matches(event, trigger.kind, trigger.location, trigger.subject)
             for event in new_events
+            if event.visibility == "public"
         ):
             continue
         fired.append(trigger)
@@ -158,6 +212,7 @@ def fire_world_triggers(
                 trigger.location_id,
             )
             continue
+        present_names, nearby_names = _audience(state, location.id, trigger.propagation)
         events.append(
             environment_event(
                 start=state.clock,
@@ -166,6 +221,8 @@ def fire_world_triggers(
                 location_id=location.id,
                 influenced_names=[],
                 propagation=trigger.propagation,
+                present_names=present_names,
+                nearby_names=nearby_names,
             )
         )
     if fired:
